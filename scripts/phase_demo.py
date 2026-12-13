@@ -200,7 +200,7 @@ async def phase2(dsn: str, r: Report) -> None:
             from cam.db.engine import Database
             from cam.services.roles import RoleService
 
-            db = Database(dsn)
+            db = Database(settings.dsn)
             await RoleService(db).grant(admin_actor, "platform_admin", None, actor="phase-demo")
             await db.dispose()
         r.p(f"`{admin_actor}` is the platform admin.")
@@ -444,33 +444,18 @@ def explain_copilot_error(exc: Exception) -> str:
     return text_[:300]
 
 
-async def phase3(dsn: str, r: Report) -> None:
-    import json
-    import secrets as pysecrets
-
-    from cam import LocalKeyring, generate_key
+async def setup_issues_mcp(settings: CamSettings, keys: Any, admin_actor: str, token: str) -> None:
+    """The demo issue tracker as an MCP server, with its token stored encrypted and bound to it."""
     from cam.manager import open_admin
-    from cam.sdk.builder import describe
-    from cam.specs import CredentialSpec, McpAuthBinding, McpServerSpec, PromptSpec
-    from cam.testing.fakes import FakeCopilotClient, FakeSession
+    from cam.specs import CredentialSpec, McpAuthBinding, McpServerSpec
 
-    token = "demo-" + pysecrets.token_hex(12)
-    keys = LocalKeyring.from_string(f"v1:{generate_key()}")
-    admin_actor = "platform-admin@demo"
     script = str(ROOT / "examples" / "mcp" / "issues_server.py")
-    model = os.environ.get("CAM_DEMO_MODEL", "auto")
-
-    r.h("1. Set up: MCP server, credential, grant, a custom tool and two agents")
-    await migrate.upgrade(dsn)
-    registry = ToolRegistry()
-    registry.register(read_repo_file, description="Read a file from the application's repository")
-    settings = CamSettings(dsn=dsn)
     async with open_admin(settings, actor=admin_actor, key_provider=keys) as admin:
         if not await admin.bootstrap():
             from cam.db.engine import Database
             from cam.services.roles import RoleService
 
-            db = Database(dsn)
+            db = Database(settings.dsn)
             await RoleService(db).grant(admin_actor, "platform_admin", None, actor="phase-demo")
             await db.dispose()
         await admin.upsert_server(
@@ -492,6 +477,29 @@ async def phase3(dsn: str, r: Report) -> None:
         except Exception:
             await admin.rotate_credential("issues-bot", {"ISSUES_API_TOKEN": token})
         await admin.discover("issues")
+
+
+async def phase3(dsn: str, r: Report) -> None:
+    import json
+    import secrets as pysecrets
+
+    from cam import LocalKeyring, generate_key
+    from cam.sdk.builder import describe
+    from cam.specs import PromptSpec
+    from cam.testing.fakes import FakeCopilotClient, FakeSession
+
+    token = "demo-" + pysecrets.token_hex(12)
+    keys = LocalKeyring.from_string(f"v1:{generate_key()}")
+    admin_actor = "platform-admin@demo"
+    str(ROOT / "examples" / "mcp" / "issues_server.py")
+    model = os.environ.get("CAM_DEMO_MODEL", "auto")
+
+    r.h("1. Set up: MCP server, credential, grant, a custom tool and two agents")
+    await migrate.upgrade(dsn)
+    registry = ToolRegistry()
+    registry.register(read_repo_file, description="Read a file from the application's repository")
+    settings = CamSettings(dsn=dsn)
+    await setup_issues_mcp(settings, keys, admin_actor, token)
 
     async with AgentManager(
         settings,
@@ -586,11 +594,10 @@ async def phase3(dsn: str, r: Report) -> None:
 
         r.h("3. A live run through the Copilot SDK")
         if not am.clients.token:
-            r.p("`COPILOT_GITHUB_TOKEN` is not set, so the live run was skipped.")
-            r.check(
-                "Copilot token available",
-                not os.environ.get("GITHUB_ACTIONS"),
-                "add the COPILOT_GITHUB_TOKEN repository secret",
+            r.p(
+                "`COPILOT_GITHUB_TOKEN` is not set for this run, so the live part was skipped. "
+                "On pull requests only the newest phase talks to Copilot; run this phase from the "
+                "Actions tab to include it."
             )
             return
         try:
@@ -697,7 +704,309 @@ async def phase3(dsn: str, r: Report) -> None:
             r.p("Note: the model chose not to delegate to `code-reader` this time; that choice is the SDK's.")
 
 
-PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1, 2: phase2, 3: phase3}
+# -- Phase 4 ----------------------------------------------------------------------------------
+class Requirements(BaseModel):
+    issue: str
+    summary: str
+    requirements: list[str]
+
+
+class GeneratedTest(BaseModel):
+    filename: str = Field(description="test_<something>.py")
+    code: str = Field(description="the whole pytest file")
+
+
+async def write_tests(ctx: Any) -> dict[str, Any]:
+    """Transform: write each generated test to a folder named after the pipeline run (idempotent)."""
+    import re as _re
+    import tempfile
+
+    out = Path(tempfile.gettempdir()) / "cam-demo-tests" / str(ctx.pipeline_run_id)
+    out.mkdir(parents=True, exist_ok=True)
+    files, invalid = [], []
+    for i, t in enumerate(ctx.steps["generate"]):
+        stem = _re.sub(r"[^a-z0-9_]", "_", Path(t["filename"]).stem.lower()) or "generated"
+        name = f"test_{i}_{stem.removeprefix('test_')}.py"
+        try:
+            compile(t["code"], name, "exec")
+        except SyntaxError as exc:
+            invalid.append(f"{name}: {exc.msg} (line {exc.lineno})")
+        (out / name).write_text(t["code"], encoding="utf-8")
+        files.append(name)
+    return {"dir": str(out), "files": files, "invalid": invalid}
+
+
+async def run_tests(ctx: Any) -> dict[str, Any]:
+    """Transform: run the generated tests with pytest against examples/demo_repo."""
+    import re as _re
+
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "examples" / "demo_repo"))
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", ctx.steps["write"]["dir"],
+        ctx.steps["write"]["dir"], env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )  # fmt: skip
+    raw, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+    text_ = raw.decode("utf-8", "replace")
+    summary = next((ln for ln in reversed(text_.splitlines()) if _re.search(r"passed|failed|error", ln)), "")
+    count = lambda word: int(m.group(1)) if (m := _re.search(rf"(\d+) {word}", summary)) else 0  # noqa: E731
+    return {"exit_code": proc.returncode, "summary": summary.strip("= "), "passed": count("passed"),
+            "failed": count("failed") + count("error")}  # fmt: skip
+
+
+def qa_pipeline_spec() -> Any:
+    from cam.specs import PipelineSpec, RetrySpec, StepSpec
+
+    return PipelineSpec(
+        name="qa-from-issue",
+        description="Issue -> requirements -> test plan -> one pytest file per case -> run them",
+        input_schema={
+            "type": "object",
+            "required": ["issue_key"],
+            "properties": {
+                "issue_key": {"type": "string"},
+                "max_cases": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
+                "product": {"type": "string"},
+            },
+        },
+        max_concurrency=4,
+        steps=[
+            StepSpec(
+                key="context", type="agent", agent="requirements-analyst",
+                input_template="Read issue {{ input.issue_key }} and list the requirements it implies.",
+            ),
+            StepSpec(
+                key="plan", type="agent", agent="test-planner", depends_on=["context"],
+                vars={"product": "input.product"},
+                input_template=(
+                    "Requirements for {{ input.issue_key }}:\n{{ steps.context.output | tojson(2) }}\n\n"
+                    "Plan exactly {{ input.max_cases | default(2) }} test cases for login.py."
+                ),
+            ),
+            StepSpec(
+                key="generate", type="parallel", agent="test-writer", depends_on=["plan"],
+                config={"over": "steps.plan.output.cases[: input.max_cases | default(2)]", "as": "case",
+                        "max_concurrency": 2},
+                input_template="Write the pytest file for case {{ index + 1 }}:\n{{ case | tojson(2) }}",
+                output_schema=GeneratedTest.model_json_schema(),
+                retry=RetrySpec(max_attempts=2, retry_on=["validation", "timeout"]),
+            ),
+            StepSpec(key="write", type="transform", depends_on=["generate"], config={"fn": "write_tests"}),
+            StepSpec(key="check", type="transform", depends_on=["write"], config={"fn": "run_tests"}),
+        ],
+        output="{'files': steps.write.output.files, 'pytest': steps.check.output.summary}",
+    )  # fmt: skip
+
+
+async def phase4(dsn: str, r: Report) -> None:
+    import json
+    import secrets as pysecrets
+
+    from cam import LocalKeyring, TransformRegistry, generate_key
+    from cam.specs import McpBinding, PromptSpec, SubAgentRef
+    from cam.testing.fakes import FakeCopilotClient, FakeSession
+
+    token = "demo-" + pysecrets.token_hex(12)
+    keys = LocalKeyring.from_string(f"v1:{generate_key()}")
+    admin_actor = "platform-admin@demo"
+    model = os.environ.get("CAM_DEMO_MODEL", "auto")
+    app = "qa-pipelines"
+
+    r.h("1. Set up: MCP server, four agents, two transforms and the pipeline")
+    await migrate.upgrade(dsn)
+    registry = ToolRegistry()
+    registry.register(read_repo_file, description="Read a file from the application's repository")
+    transforms = TransformRegistry()
+    transforms.register("write_tests", write_tests)
+    transforms.register("run_tests", run_tests)
+    settings = CamSettings(dsn=dsn)
+    await setup_issues_mcp(settings, keys, admin_actor, token)
+
+    async with AgentManager(
+        settings, application=app, actor=admin_actor, key_provider=keys, registry=registry,
+        create_application=True, transforms=transforms,
+    ) as am:  # fmt: skip
+        await am.admin.make_available(app, "issues", ceiling_mode="read_only", mode="read_only")
+        prompts = {
+            "analyst": "You are requirements-analyst. Read the issue with the issues tool (get_issue), then reply "
+            "with JSON only: the issue key, a one-line summary, and the concrete requirements it implies.",
+            "reader": "You are code-reader. Use read_repo_file to read source files and explain precisely how the "
+            "code behaves. Never guess file contents.",
+            "planner": "You are test-planner for {{ product }}. Ask the code-reader sub-agent how login.py "
+            "behaves, then reply with JSON only: the planned test cases, each with a title and the expected "
+            "behaviour.",
+            "writer": "You are test-writer. Read login.py with read_repo_file, then write one self-contained "
+            "pytest file for the test case you are given. The module under test is importable as `login` "
+            "(`from login import login`). Reply with JSON only: a filename like test_<what>.py and the full "
+            "file content in code.",
+        }
+        for name, template in prompts.items():
+            info = await am.prompts.new_version(
+                PromptSpec(
+                    name=name, template=template,
+                    variables_schema={"type": "object", "properties": {"product": {"type": "string",
+                                                                                   "default": "the app"}}},
+                )
+            )  # fmt: skip
+            await am.prompts.set_label(name, "prod", version=info.version)
+        agents = [
+            AgentSpec(name="requirements-analyst", description="Reads an issue and lists its requirements",
+                      model=model, prompt="analyst@prod", output_schema=Requirements.model_json_schema(),
+                      mcp_servers=[McpBinding(server="issues", tools=["get_issue"], required=["get_issue"])]),
+            AgentSpec(name="code-reader", description="Reads the application's source code (login.py and "
+                      "others) and explains exactly how it behaves", model=model, prompt="reader@prod",
+                      tools=["read_repo_file"]),
+            AgentSpec(name="test-planner", description="Turns requirements into a short test plan", model=model,
+                      prompt="planner@prod", subagents=[SubAgentRef(agent="code-reader@prod")],
+                      output_schema=Plan.model_json_schema()),
+            AgentSpec(name="test-writer", description="Writes one pytest file for one planned case", model=model,
+                      prompt="writer@prod", tools=["read_repo_file"]),
+        ]  # fmt: skip
+        for spec in agents:
+            await am.agents.save_draft(spec)
+            await am.agents.publish(spec.name, label="prod")
+        pv = await am.pipelines.apply(qa_pipeline_spec())
+        r.p(f"Pipeline `{pv.pipeline}` v{pv.version} (label prod), agents on model `{model}`:")
+        r.table(
+            ["step", "type", "agent / transform", "after", "notes"],
+            [[st.key, st.type, st.agent or st.config.get("fn"), ", ".join(st.depends_on),
+              f"one session per item of `{st.config['over']}`, 2 at a time, retry on validation"
+              if st.type == "parallel" else ""] for st in pv.steps],
+        )  # fmt: skip
+        again = await am.pipelines.apply(qa_pipeline_spec())
+        r.check(
+            "publishing the same definition again reuses v1", again.reused and again.version == pv.version
+        )
+
+        r.h("2. A run with a scripted model (free, no Copilot call)")
+        state = {"bad": 2, "active": 0, "max_active": 0, "writers": 0}
+        two_writers = asyncio.Event()
+
+        async def fake_script(session: FakeSession, prompt: str) -> str:
+            system = session.kwargs["system_message"]["content"]
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+            try:
+                if "test-writer" in system:  # meet the other writer, so overlap does not depend on timing
+                    state["writers"] += 1
+                    if state["writers"] >= 2:
+                        two_writers.set()
+                    try:
+                        await asyncio.wait_for(two_writers.wait(), 3)
+                    except TimeoutError:
+                        pass
+                    finally:
+                        state["writers"] -= 1
+                await asyncio.sleep(0.05)
+                session.usage(120, 30)
+                if "requirements-analyst" in system:
+                    await session.call_tool("issues-get_issue", {"key": "PROJ-1"})
+                    return json.dumps(
+                        {
+                            "issue": "PROJ-1",
+                            "summary": "Empty password crashes login",
+                            "requirements": ["reject an empty password with a clear error"],
+                        }
+                    )
+                if "test-planner" in system:
+                    return json.dumps(
+                        {
+                            "cases": [
+                                {
+                                    "title": "empty password is rejected",
+                                    "expected": "ValueError('password is required')",
+                                },
+                                {
+                                    "title": "short password is rejected",
+                                    "expected": "ValueError('password too short')",
+                                },
+                                {"title": "a third case the pipeline caps away", "expected": "-"},
+                            ]
+                        }
+                    )
+                if "for case " in prompt:  # first turn; a repair turn keeps the session's case
+                    session.n = int(prompt.split("for case ")[1].split(":")[0])  # type: ignore[attr-defined]
+                n = session.n  # type: ignore[attr-defined]
+                if n == 1 and state["bad"] > 0:  # case 1 answers prose twice: the attempt fails validation
+                    state["bad"] -= 1
+                    return "Sure! Here is your test."
+                pw, msg = ("''", "password is required") if n == 1 else ("'short'", "password too short")
+                code = (
+                    f"import pytest\nfrom login import login\n\n\ndef test_case_{n}():\n"
+                    f"    with pytest.raises(ValueError, match='{msg}'):\n        login('alice', {pw})\n"
+                )
+                return json.dumps({"filename": f"test_case_{n}.py", "code": code})
+            finally:
+                state["active"] -= 1
+
+        real_factory = am.clients._factory
+        am.clients._factory = lambda: FakeCopilotClient(fake_script)
+        am.clients._client = None
+        fake = await am.pipelines.run("qa-from-issue", {"issue_key": "PROJ-1", "max_cases": 2})
+        await am.clients.stop()
+        am.clients._factory = real_factory
+        am.clients._client = None
+        step_table(r, await am.pipelines.runs.get(fake.run_id))
+        r.check("scripted pipeline run succeeded", fake.ok, fake.error or "")
+        if fake.ok:
+            r.check("plan was capped to 2 cases and 2 test files were written", len(fake.output["files"]) == 2,
+                    ", ".join(fake.output["files"]))  # fmt: skip
+            r.check("generated tests ran with pytest", fake.steps["check"].output["passed"] == 2,
+                    fake.output["pytest"])  # fmt: skip
+            r.check("the two writer sessions ran in parallel", state["max_active"] == 2)
+            info = await am.pipelines.runs.get(fake.run_id)
+            gen = next(s for s in info.steps if s.key == "generate")
+            r.check("the bad answer for case 1 was retried in a new session",
+                    [a.status for a in gen.agent_runs if a.item == 0] == ["failed", "succeeded"])  # fmt: skip
+
+        r.h("3. A live run through the Copilot SDK")
+        if not am.clients.token:
+            r.p("`COPILOT_GITHUB_TOKEN` is not set for this run, so the live part was skipped.")
+            return
+        r.p("This uses roughly 4 to 6 premium requests: one per agent session, plus any repair turns.")
+        live = await am.pipelines.run(
+            "qa-from-issue", {"issue_key": "PROJ-1", "max_cases": 2, "product": "login"}
+        )
+        info = await am.pipelines.runs.get(live.run_id)
+        step_table(r, info)
+        if live.ok:
+            r.p(f"Output: `{json.dumps(live.output)}`")
+        r.check("live pipeline run succeeded", live.ok, live.error or "")
+        ctx_run = next((a for s in info.steps if s.key == "context" for a in s.agent_runs), None)
+        tools = []
+        if ctx_run is not None:
+            tools = [e["data"].get("tool_name") for e in await am.runs.events(ctx_run.id)
+                     if e["type"] == "tool.execution_start"]  # fmt: skip
+        r.check("requirements-analyst read the issue through MCP", "issues-get_issue" in tools,
+                ", ".join(map(str, tools)))  # fmt: skip
+        if live.ok:
+            w = live.steps["write"].output
+            r.check("one test file per planned case, all valid Python",
+                    len(w["files"]) == 2 and not w["invalid"], "; ".join(w["invalid"]))  # fmt: skip
+            c = live.steps["check"].output
+            r.p(f"pytest on the generated tests: **{c['summary'] or 'no summary'}** "
+                "(informational: the model wrote these tests, cam only runs them)")  # fmt: skip
+            r.check("tokens were counted across all sessions", live.input_tokens > 0 and live.output_tokens > 0,
+                    f"{live.input_tokens} in / {live.output_tokens} out")  # fmt: skip
+
+
+def step_table(r: Report, info: Any) -> None:
+    import json
+
+    rows: list[list[Any]] = []
+    for st in info.steps:
+        err = (st.error or {}).get("error") or ""
+        rows.append([st.key, st.attempt, st.status, "", st.duration_ms, err[:120]])
+        for a in st.agent_runs:
+            item = f"item {a.item}: " if a.item is not None else ""
+            rows.append(["", "", a.status, f"{item}{a.agent} v{a.version}, {a.input_tokens}+{a.output_tokens} tokens, "
+                         f"{a.tool_calls} tool calls, {a.subagent_runs} sub-agent runs", a.duration_ms,
+                         (a.error or "")[:120]])  # fmt: skip
+    r.table(["step", "attempt", "status", "agent session", "ms", "error"], rows)
+    if info.status != "succeeded" and info.error:
+        r.p(f"Run error: `{json.dumps(info.error)[:300]}`")
+
+
+PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1, 2: phase2, 3: phase3, 4: phase4}
 
 
 async def main() -> int:

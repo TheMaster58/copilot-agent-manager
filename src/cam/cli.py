@@ -41,10 +41,11 @@ secrets_app = typer.Typer(
 )
 admin_app = typer.Typer(no_args_is_help=True, help="Roles.")
 runs_app = typer.Typer(no_args_is_help=True, help="Agent runs and their events.")
+pipelines_app = typer.Typer(no_args_is_help=True, help="Pipelines of agents, their versions and runs.")
 mcp_app.add_typer(mcp_auth_app, name="auth")
 for sub, name in [(db_app, "db"), (apps_app, "apps"), (agents_app, "agents"), (prompts_app, "prompts"),
                   (skills_app, "skills"), (tools_app, "tools"), (mcp_app, "mcp"), (secrets_app, "secrets"),
-                  (admin_app, "admin"), (runs_app, "runs")]:  # fmt: skip
+                  (admin_app, "admin"), (runs_app, "runs"), (pipelines_app, "pipelines")]:  # fmt: skip
     app.add_typer(sub, name=name)
 
 console = Console()
@@ -890,6 +891,175 @@ def runs_events(
 
     _table(f"run {run_id} events", ["#", "type", "agent", "detail"],
            [[e["seq"], e["type"], e["agent"], summary(e)] for e in _run(go)])  # fmt: skip
+
+
+# pipelines -------------------------------------------------------------------
+@pipelines_app.command("list")
+def pipelines_list(app_: AppOpt = None, dsn: DsnOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.list()
+
+    _table("pipelines", ["name", "latest", "status", "labels"],
+           [[p.name, p.latest_version, p.latest_status, ", ".join(f"{k}=v{v}" for k, v in sorted(p.labels.items()))]
+            for p in _run(go)])  # fmt: skip
+
+
+@pipelines_app.command("show")
+def pipelines_show(ref: str, app_: AppOpt = None, dsn: DsnOpt = None) -> None:
+    """Steps of one version: NAME (prod label), NAME@LABEL or NAME:VERSION."""
+
+    async def go() -> Any:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.get(ref)
+
+    v = _run(go)
+    console.print(f"[bold]{v.pipeline} v{v.version}[/bold] ({v.status}); labels: {', '.join(v.labels) or '-'}; "
+                  f"max concurrency {v.max_concurrency}")  # fmt: skip
+    _table("steps", ["key", "type", "agent / fn", "after", "when", "retry", "detail"], [
+        [st.key, st.type, st.agent or st.config.get("fn"), ", ".join(st.depends_on), st.when,
+         f"{st.retry.get('max_attempts', 1)}x" if st.retry.get("max_attempts", 1) > 1 else "",
+         f"over {st.config['over']}" if st.type == "parallel" else ("schema" if st.output_schema else "")]
+        for st in v.steps
+    ])  # fmt: skip
+
+
+@pipelines_app.command("versions")
+def pipelines_versions(name: str, app_: AppOpt = None, dsn: DsnOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.versions(name)
+
+    _table(f"{name} versions", ["version", "status", "steps", "labels", "published"],
+           [[v.version, v.status, len(v.steps), ", ".join(v.labels), v.published_at] for v in _run(go)])  # fmt: skip
+
+
+@pipelines_app.command("publish")
+def pipelines_publish(
+    name: str, version: int | None = None, label: str | None = None, app_: AppOpt = None, dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:  # fmt: skip
+    """Publish the draft (or --version) and optionally move --label to it."""
+
+    async def go() -> Any:
+        async with AgentManager.from_settings(_settings(dsn), application=app_, actor=actor,
+                                              registry=ToolRegistry()) as am:  # fmt: skip
+            return await am.pipelines.publish(name, version=version, label=label)
+
+    v = _run(go)
+    note = " (identical to an existing version; reused)" if v.reused else ""
+    console.print(f"{v.pipeline} v{v.version} is {v.status}{note}; labels: {', '.join(v.labels) or '-'}")
+
+
+@pipelines_app.command("label")
+def pipelines_label(
+    name: str, label: str, version: Annotated[int, typer.Option("--version", "-v")], reason: str | None = None,
+    app_: AppOpt = None, dsn: DsnOpt = None, actor: ActorOpt = None,
+) -> None:  # fmt: skip
+    """Point LABEL at VERSION (this is how you roll back)."""
+
+    async def go() -> Any:
+        async with AgentManager.from_settings(_settings(dsn), application=app_, actor=actor,
+                                              registry=ToolRegistry()) as am:  # fmt: skip
+            return await am.pipelines.set_label(name, label, version=version, reason=reason)
+
+    v = _run(go)
+    console.print(f"{label} -> {v.pipeline} v{v.version}")
+
+
+@pipelines_app.command("history")
+def pipelines_history(name: str, app_: AppOpt = None, dsn: DsnOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.label_history(name)
+
+    _table(f"{name} label moves", ["label", "from", "to", "by", "reason", "at"],
+           [[h.label, h.from_version, h.to_version, h.moved_by, h.reason, h.moved_at] for h in _run(go)])  # fmt: skip
+
+
+@pipelines_app.command("run")
+def pipelines_run(
+    ref: str,
+    input_json: Annotated[str, typer.Option("--input", "-i", help="run input as JSON, or @file.json")] = "{}",
+    import_: Annotated[
+        list[str] | None,
+        typer.Option("--import", help="Python module that registers transforms and tools (repeat)"),
+    ] = None,
+    tenant: str | None = None,
+    app_: AppOpt = None,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Run a pipeline inline to the end (needs COPILOT_GITHUB_TOKEN; uses premium requests)."""
+    import importlib
+    from pathlib import Path
+
+    from cam.registry.tools import default_registry
+
+    for mod in import_ or []:
+        importlib.import_module(mod)
+    raw = Path(input_json[1:]).read_text("utf-8") if input_json.startswith("@") else input_json
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise typer.BadParameter(f"--input is not valid JSON: {exc}") from exc
+
+    async def go() -> Any:
+        async with AgentManager.from_settings(_settings(dsn), application=app_, actor=actor,
+                                              registry=default_registry) as am:  # fmt: skip
+            return await am.pipelines.run(ref, payload, tenant_id=tenant)
+
+    r = _run(go)
+    console.print(f"pipeline run {r.run_id}: {r.status} in {r.duration_ms} ms, "
+                  f"tokens {r.input_tokens}+{r.output_tokens}")  # fmt: skip
+    _table("steps", ["step", "status", "attempts", "sessions", "ms", "error"],
+           [[k, s.status, s.attempts, len(s.agent_run_ids), s.duration_ms, (s.error or "")[:120]]
+            for k, s in r.steps.items()])  # fmt: skip
+    console.print(json.dumps(r.output, indent=2)[:4000] if r.ok else f"[red]{r.error}[/red]")
+    if not r.ok:
+        raise typer.Exit(1)
+
+
+@pipelines_app.command("runs")
+def pipelines_runs(
+    pipeline: str | None = None, limit: int = 20, app_: AppOpt = None, dsn: DsnOpt = None
+) -> None:
+    async def go() -> list[Any]:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.runs.list(pipeline, limit=limit)
+
+    _table("pipeline runs", ["id", "pipeline", "version", "status", "tenant", "started", "finished"],
+           [[r.id, r.pipeline, r.version, r.status, r.tenant_id, r.started_at, r.finished_at]
+            for r in _run(go)])  # fmt: skip
+
+
+@pipelines_app.command("run-show")
+def pipelines_run_show(
+    run_id: Annotated[str, typer.Argument(help="pipeline run id or 'latest'")], app_: AppOpt = None,
+    dsn: DsnOpt = None,
+) -> None:  # fmt: skip
+    """A run's step attempts and the agent sessions under each."""
+
+    async def go() -> Any:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.runs.get(run_id)
+
+    r = _run(go)
+    console.print(f"[bold]{r.pipeline} v{r.version}[/bold] run {r.id}: {r.status}; "
+                  f"tokens {r.input_tokens}+{r.output_tokens}")  # fmt: skip
+    if r.error:
+        console.print(f"[red]{r.error.get('error')}[/red]")
+    rows: list[list[Any]] = []
+    for st in r.steps:
+        err = (st.error or {}).get("error")
+        rows.append([st.key, st.attempt, st.status, "", st.duration_ms, (err or "")[:100]])
+        for a in st.agent_runs:
+            item = f"[{a.item}] " if a.item is not None else ""
+            rows.append(["", "", a.status, f"{item}{a.agent} v{a.version} {a.input_tokens}+{a.output_tokens} tok, "
+                         f"{a.tool_calls} tools", a.duration_ms, (a.error or "")[:100]])  # fmt: skip
+    _table("steps", ["step", "attempt", "status", "agent session", "ms", "error"], rows)
+    if r.output is not None:
+        console.print(json.dumps(r.output, indent=2)[:3000])
 
 
 def main() -> None:

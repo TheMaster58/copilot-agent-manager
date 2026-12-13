@@ -113,3 +113,46 @@ class LabelMove:
     moved_at: datetime
     moved_by: str | None
     reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StepInfo:
+    key: str
+    type: str
+    agent: str | None
+    depends_on: tuple[str, ...]
+    when: str | None
+    input_template: str
+    vars: dict[str, str]
+    output_schema: dict[str, Any] | None
+    config: dict[str, Any]
+    retry: dict[str, Any]
+    entry_agent: str | None = None
+    timeout_s: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineVersionInfo:
+    pipeline: str
+    version: int
+    id: uuid.UUID
+    status: str
+    description: str | None
+    input_schema: dict[str, Any]
+    output: str | None
+    max_concurrency: int
+    steps: tuple[StepInfo, ...]
+    content_hash: str | None
+    created_at: datetime
+    published_at: datetime | None
+    labels: tuple[str, ...] = ()
+    reused: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineSummary:
+    name: str
+    description: str | None
+    latest_version: int | None
+    latest_status: str | None
+    labels: dict[str, int] = field(default_factory=dict)

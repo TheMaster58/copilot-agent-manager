@@ -2,12 +2,12 @@
 
 A Python library for building pipelines of AI agents on the
 [Microsoft Copilot SDK 2.0](https://pypi.org/project/microsoft-copilot-sdk/).
-Agents, prompts, tools, skills and (soon) MCP servers are stored and versioned in
+Agents, prompts, tools, skills, MCP servers and pipelines are stored and versioned in
 Postgres, so the projects that use them can publish, label and roll back agents
 without redeploying code.
 
-> Status: **Phase 3 – runtime**: agents and their sub-agents run through the Copilot SDK.
-> Pipelines arrive in Phase 4. See the [roadmap](#roadmap).
+> Status: **Phase 4 – pipelines**: agents run through the Copilot SDK, alone or as steps of a
+> pipeline that cam executes. Workers, resume and approvals arrive in Phase 5. See the [roadmap](#roadmap).
 
 ## What Phase 1 gives you
 
@@ -19,6 +19,58 @@ without redeploying code.
 - **`cam apply`**: keep definitions in YAML in Git and apply them; unchanged items are left alone.
 - **Postgres schema** in its own `agent_manager` schema, managed by Alembic migrations that do not
   clash with your own.
+
+## What Phase 4 adds
+
+Composition has two levels: **inside a step the model chooses** (the SDK's sub-agents), **across
+steps the code chooses** (a DAG cam executes). Use steps when order, typed hand-offs, retries or
+fan-out must be guaranteed.
+
+- **Pipelines** with drafts, validated publishing, labels and rollback, like agents. A version is
+  immutable; agent steps refer to agents by label (`test-planner@prod`) or pin a version (`:3`).
+- **Step types**: `agent` (one session), `parallel` (one session per item of a list, with its own
+  concurrency limit and fail-fast), and `transform` (your Python function, `@cam.transform`).
+- **Wiring in Jinja2**: templates and expressions see `input`, `steps.<key>.output` and `run`;
+  `when:` skips a step; `vars:` fills the agent's prompt variables.
+- **Retries** per step (`max_attempts`, exponential `backoff_s`, `retry_on: [error, timeout, validation]`).
+  A step's `output_schema` is enforced, with one repair turn before an attempt counts as failed.
+- **Run records**: `pipeline_runs` and one `step_runs` row per attempt, each linked to the
+  `agent_runs` it started. `cam pipelines run-show latest` prints the tree with tokens and errors.
+
+```python
+import cam
+from cam import PipelineSpec, StepSpec, RetrySpec
+
+@cam.transform("write_tests")
+async def write_tests(ctx: cam.TransformContext) -> dict:
+    ...  # ctx.steps["generate"] is a list of GeneratedTest dicts; ctx.step_run_id is an idempotency key
+    return {"files": [...]}
+
+qa = PipelineSpec(
+    name="qa-from-issue",
+    input_schema={"type": "object", "required": ["issue_key"], "properties": {"issue_key": {"type": "string"}}},
+    steps=[
+        StepSpec(key="context", type="agent", agent="requirements-analyst",
+                 input_template="Read issue {{ input.issue_key }} and list its requirements."),
+        StepSpec(key="plan", type="agent", agent="test-planner", depends_on=["context"],
+                 input_template="{{ steps.context.output | tojson }}"),
+        StepSpec(key="generate", type="parallel", agent="test-writer", depends_on=["plan"],
+                 config={"over": "steps.plan.output.cases", "as": "case", "max_concurrency": 3},
+                 input_template="Write a test for {{ case | tojson }}", output_schema=GeneratedTest,
+                 retry=RetrySpec(max_attempts=2, retry_on=["validation", "timeout"])),
+        StepSpec(key="write", type="transform", depends_on=["generate"], config={"fn": "write_tests"}),
+    ],
+)
+
+async with cam.AgentManager.from_settings(application="qa-pipeline") as am:
+    await am.pipelines.apply(qa)                      # draft + publish + move the prod label
+    result = await am.pipelines.run("qa-from-issue", {"issue_key": "PROJ-1"})
+    print(result.status, result.output, result.input_tokens)
+```
+
+Pipelines can also live in `cam.yaml` under `pipelines:`. From the CLI:
+`cam pipelines list | show | versions | publish | label | history | run | runs | run-show`
+(`cam pipelines run NAME --input '{"issue_key": "PROJ-1"}' --import my_project.transforms`).
 
 ## What Phase 3 adds
 
@@ -148,9 +200,9 @@ ruff check . && mypy src
 | --- | --- | --- |
 | 1 | Registry: applications, prompts, skills, tools, agents, labels, `cam apply` | ✅ v0.1.0 |
 | 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | ✅ v0.2.0 |
-| 3 | Runtime: run agents and sub-agents through the Copilot SDK | ✅ this release |
-| 4 | Pipelines | next |
-| 5 | Durability: workers, resume, approvals | |
+| 3 | Runtime: run agents and sub-agents through the Copilot SDK | ✅ v0.3.0 |
+| 4 | Pipelines: DAG engine, agent / parallel / transform steps, inline runs | ✅ this release |
+| 5 | Durability: workers, leases, resume, approvals, cancel | next |
 | 6 | Hardening: telemetry, KMS, load tests | |
 
 Each phase ships with a **Phase demo** workflow (Actions → Phase demo → Run workflow) that runs an

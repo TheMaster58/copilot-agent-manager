@@ -115,8 +115,11 @@ class AgentRunner:
         timeout_s: float | None = None,
         working_directory: str | None = None,
         step_run_id: uuid.UUID | None = None,
+        step_item: int | None = None,
+        output_schema: dict[str, Any] | None = None,
         raise_on_failure: bool = False,
     ) -> AgentResult:
+        """Run ``ref`` in one SDK session. ``output_schema`` overrides the agent's own schema."""
         root = await self._resolver.resolve(ref)
         run_id = uuid.uuid4()
         ctx = RunContext(
@@ -142,8 +145,8 @@ class AgentRunner:
             s.add(
                 m.AgentRun(
                     id=run_id, application_id=root.application_id, agent_version_id=root.version_id,
-                    step_run_id=step_run_id, sdk_session_id=ctx.session_id, status="running", tenant_id=tenant_id,
-                    actor=actor, input=input, vars=ctx.vars, resolved_spec=snapshot,
+                    step_run_id=step_run_id, step_item=step_item, sdk_session_id=ctx.session_id, status="running",
+                    tenant_id=tenant_id, actor=actor, input=input, vars=ctx.vars, resolved_spec=snapshot,
                 )
             )  # fmt: skip
 
@@ -168,7 +171,7 @@ class AgentRunner:
         text: str | None = None
         data: Any = None
         error: str | None = None
-        schema = output.model_json_schema() if output is not None else root.output_schema
+        schema = output.model_json_schema() if output is not None else output_schema or root.output_schema
         async with self._clients.sessions:
             session = None
             try:

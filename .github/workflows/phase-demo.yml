@@ -1,15 +1,16 @@
 name: Phase demo
 
 # Run from the Actions tab (Phase demo -> Run workflow), including from the GitHub mobile app.
-# On pull requests it runs every phase's demo. Results appear on each run's Summary page.
+# On pull requests it runs every phase's demo; only the newest phase talks to Copilot, to save
+# premium requests. Results appear on each run's Summary page.
 on:
   workflow_dispatch:
     inputs:
       phase:
         description: Which phase to demo
         type: choice
-        options: ["3", "2", "1"]
-        default: "3"
+        options: ["4", "3", "2", "1"]
+        default: "4"
   pull_request:
 
 permissions:
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3"]') }}
+        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3", "4"]') }}
     services:
       postgres:
         image: postgres:16
@@ -41,12 +42,12 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv venv && uv pip install -e ".[cli]"
+      - run: uv venv && uv pip install -e ".[cli]" pytest
       - name: Run the demo
         run: uv run python scripts/phase_demo.py --phase "${{ matrix.phase }}"
         env:
-          # Only phase 3 talks to Copilot (a few premium requests per run).
-          COPILOT_GITHUB_TOKEN: ${{ matrix.phase == '3' && secrets.COPILOT_GITHUB_TOKEN || '' }}
+          # Only the newest phase (or the one picked by hand) talks to Copilot: a few premium requests per run.
+          COPILOT_GITHUB_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || matrix.phase == '4') && secrets.COPILOT_GITHUB_TOKEN || '' }}
       - name: Try the CLI on the demo data (phase 1)
         if: always() && matrix.phase == '1'
         run: |
@@ -81,5 +82,17 @@ jobs:
             uv run cam runs list --app qa-runtime
             uv run cam runs show latest --app qa-runtime
             uv run cam runs events latest --app qa-runtime
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Try the CLI on the demo data (phase 4)
+        if: always() && matrix.phase == '4'
+        run: |
+          {
+            echo "### CLI output"
+            echo '```'
+            uv run cam pipelines list --app qa-pipelines
+            uv run cam pipelines show qa-from-issue --app qa-pipelines
+            uv run cam pipelines runs --app qa-pipelines
+            uv run cam pipelines run-show latest --app qa-pipelines
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
