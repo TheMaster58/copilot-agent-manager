@@ -31,6 +31,34 @@ class FakeEvent:
     agent_id: str | None = None
 
 
+def _camel(value: Any) -> Any:
+    """The real SDK's event ``to_dict()`` uses camelCase keys; the fake matches it."""
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            head, *rest = k.split("_")
+            out[head + "".join(p.title() for p in rest)] = _camel(v)
+        return out
+    if isinstance(value, list):
+        return [_camel(v) for v in value]
+    return value
+
+
+# Named like the SDK's request classes: the permission handler goes by the class name.
+@dataclass
+class PermissionRequestCustomTool:
+    tool_name: str
+    tool_call_id: str
+    tool_description: str = ""
+
+
+@dataclass
+class PermissionRequestMcp:
+    server_name: str
+    tool_name: str
+    tool_call_id: str
+
+
 @dataclass
 class ToolCallRecord:
     name: str
@@ -59,7 +87,7 @@ class FakeSession:
         return lambda: self._handlers.remove(handler)
 
     def emit(self, type_: str, data: dict[str, Any] | None = None, agent_id: str | None = None) -> None:
-        ev = FakeEvent(type_, data or {}, agent_id)
+        ev = FakeEvent(type_, _camel(data or {}), agent_id)
         for h in list(self._handlers):
             h(ev)
 
@@ -85,6 +113,10 @@ class FakeSession:
         if agent_type:
             hook_input["agentType"] = agent_type
         decision = await hook(hook_input, {}) if hook else None
+        if not (decision and decision.get("permissionDecision") == "deny") and not self._approved(
+            name, call_id
+        ):
+            decision = {"permissionDecision": "deny"}
         if decision and decision.get("permissionDecision") == "deny":
             self.calls.append(ToolCallRecord(name, args, agent_id, False, None))
             self.emit("tool.execution_complete", {"tool_call_id": call_id, "success": False}, agent_id)
@@ -115,6 +147,25 @@ class FakeSession:
             "tool.execution_complete", {"tool_call_id": call_id, "success": True, "result": result}, agent_id
         )
         return result
+
+    def _approved(self, name: str, call_id: str) -> bool:
+        """Ask the permission handler the way the CLI does: the invocation names only the session."""
+        handler = (self.kwargs.get("permissions") or {}).get("on_request")
+        if handler is None:
+            return True
+        request: Any
+        if name in self._tools:
+            if getattr(self._tools[name], "skip_permission", False):
+                return True
+            request = PermissionRequestCustomTool(tool_name=name, tool_call_id=call_id)
+        else:
+            servers = ((self.kwargs.get("mcp") or {}).get("servers")) or {}
+            server = next((s for s in servers if name.startswith(f"{s}-")), None)
+            if server is None:
+                return True  # a built-in tool; not exercised by the fake
+            request = PermissionRequestMcp(server_name=server, tool_name=name, tool_call_id=call_id)
+        decision = handler(request, {"session_id": self.session_id})
+        return type(decision).__name__ == "PermissionDecisionApproveOnce"
 
     async def send_and_wait(self, prompt: str, *, response_schema: Any = None, **_: Any) -> FakeEvent:
         self.prompts.append(prompt)

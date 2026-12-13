@@ -163,7 +163,11 @@ class PolicyPermissionHandler:
 
         kind = type(request).__name__
         union = set().union(*self._allowed.values())
-        agent = self._agent_of(invocation)
+        # The request carries the tool call id that the pre-tool hook already tied to an agent;
+        # the invocation alone only names the session.
+        agent = self._agent_of(request)
+        if agent == self._root.name:
+            agent = self._agent_of(invocation)
         if kind == "PermissionRequestMcp":
             names = [mcp_tool_name(request.server_name, request.tool_name)]
         elif kind == "PermissionRequestCustomTool":
@@ -294,7 +298,12 @@ class SessionConfigBuilder:
         }
         all_mcp_prefixes = tuple(f"{s.name}-" for a in agents for s in a.mcp)
 
+        call_agents: dict[str, str] = {}
+
         def agent_of(obj: Any) -> str:
+            call_id = obj.get("toolCallId") if isinstance(obj, dict) else getattr(obj, "tool_call_id", None)
+            if call_id and call_id in call_agents:
+                return call_agents[call_id]
             if isinstance(obj, dict):
                 for key in ("agentType", "agentName"):
                     if obj.get(key) in allowed:
@@ -306,6 +315,8 @@ class SessionConfigBuilder:
         async def pre_tool_use(hook_input: dict[str, Any], _ctx: dict[str, str]) -> dict[str, Any] | None:
             name = str(hook_input.get("toolName", ""))
             agent = agent_of(hook_input)
+            if hook_input.get("toolCallId"):
+                call_agents[str(hook_input["toolCallId"])] = agent
             if name.startswith(all_mcp_prefixes) and name not in allowed.get(agent, allowed[root.name]):
                 if on_scope_denied is not None:
                     on_scope_denied(agent, name)
