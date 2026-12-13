@@ -458,7 +458,7 @@ async def phase3(dsn: str, r: Report) -> None:
     keys = LocalKeyring.from_string(f"v1:{generate_key()}")
     admin_actor = "platform-admin@demo"
     script = str(ROOT / "examples" / "mcp" / "issues_server.py")
-    model = os.environ.get("CAM_DEMO_MODEL", "gpt-5-mini")
+    model = os.environ.get("CAM_DEMO_MODEL", "auto")
 
     r.h("1. Set up: MCP server, credential, grant, a custom tool and two agents")
     await migrate.upgrade(dsn)

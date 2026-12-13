@@ -23,6 +23,7 @@ from cam.runtime.events import EventBus, EventRecorder
 from cam.runtime.render import SkillMaterializer, render_all
 from cam.runtime.resolved import ResolvedAgent, RunContext
 from cam.runtime.resolver import AgentResolver
+from cam.runtime.schema import strip_optional_nulls, to_strict_schema
 from cam.sdk.builder import SessionConfigBuilder
 from cam.sdk.client import ClientManager
 
@@ -204,32 +205,50 @@ class AgentRunner:
         schema: dict[str, Any] | None,
         timeout_s: float,
     ) -> tuple[str | None, Any, str | None]:
-        reply = await session.send_and_wait(prompt, response_schema=schema, timeout=timeout_s)
-        text = _content(reply) or recorder.last_assistant_text
-        if recorder.totals.errors and text is None:
-            return None, None, f"session error: {recorder.totals.errors[-1]}"
         if schema is None:
+            reply = await session.send_and_wait(prompt, timeout=timeout_s)
+            text = _content(reply) or recorder.last_assistant_text
+            if text is None and recorder.totals.errors:
+                return None, None, f"session error: {recorder.totals.errors[-1]}"
             return text, None, None
-        problems: list[str]
-        try:
-            data, problems = _validate(_parse_json(text or ""), output, schema)
-        except (json.JSONDecodeError, TypeError) as exc:
-            data, problems = None, [f"not valid JSON: {exc}"]
+
+        strict = to_strict_schema(schema)
+        use_schema: dict[str, Any] | None = strict
+
+        async def ask(message: str) -> str | None:
+            nonlocal use_schema
+            if use_schema is None:
+                message += "\n\nReply with only a JSON value matching this JSON Schema:\n" + json.dumps(
+                    schema
+                )
+            try:
+                reply = await session.send_and_wait(message, response_schema=use_schema, timeout=timeout_s)
+            except Exception as exc:
+                if use_schema is None or not _schema_rejected(exc):
+                    raise
+                # The provider refused the response schema: fall back to asking for JSON in the prompt.
+                recorder.record("cam.structured_output_fallback", {"reason": str(exc)[:500]})
+                use_schema = None
+                return await ask(message)
+            return _content(reply) or recorder.last_assistant_text
+
+        def check(text: str | None) -> tuple[Any, list[str]]:
+            try:
+                parsed = strip_optional_nulls(_parse_json(text or ""), schema)
+            except (json.JSONDecodeError, TypeError) as exc:
+                return None, [f"not valid JSON: {exc}"]
+            return _validate(parsed, output, schema)
+
+        text = await ask(prompt)
+        data, problems = check(text)
         if not problems:
             return text, data, None
-        # One repair turn in the same session.
         recorder.record("cam.output_repair", {"problems": problems})
-        reply = await session.send_and_wait(
+        text = await ask(
             "Your last answer failed validation:\n- " + "\n- ".join(problems)
-            + "\nReply again with only the corrected JSON.",
-            response_schema=schema,
-            timeout=timeout_s,
+            + "\nReply again with only the corrected JSON."
         )  # fmt: skip
-        text = _content(reply) or recorder.last_assistant_text
-        try:
-            data, problems = _validate(_parse_json(text or ""), output, schema)
-        except (json.JSONDecodeError, TypeError) as exc:
-            data, problems = None, [f"not valid JSON: {exc}"]
+        data, problems = check(text)
         if problems:
             return text, None, "output did not match the schema: " + "; ".join(problems)
         return text, data, None
@@ -263,6 +282,11 @@ class AgentRunner:
             subagents_used=tuple(sorted(t.subagents_used)), duration_ms=duration, session_id=ctx.session_id,
             dropped_tools={k: v for k, v in dropped.items() if v},
         )  # fmt: skip
+
+
+def _schema_rejected(exc: Exception) -> bool:
+    text = str(exc)
+    return "response_format" in text or "Invalid schema" in text or "response_schema" in text
 
 
 def _content(reply: Any) -> str | None:
