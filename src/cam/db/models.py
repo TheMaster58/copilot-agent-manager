@@ -21,7 +21,7 @@ from sqlalchemy import (
     Text,
     text,
 )
-from sqlalchemy.dialects.postgresql import ENUM, JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, ENUM, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from cam.settings import SCHEMA
@@ -187,6 +187,9 @@ class AgentVersion(Base):
         foreign_keys="AgentVersionSubagent.parent_version_id",
         order_by="AgentVersionSubagent.position",
     )
+    mcp_servers: Mapped[list[AgentVersionMcpServer]] = relationship(
+        lazy="selectin", cascade="all, delete-orphan"
+    )
 
 
 class AgentVersionTool(Base):
@@ -247,3 +250,200 @@ class LabelHistory(Base):
     moved_by: Mapped[str | None] = mapped_column(Text)
     reason: Mapped[str | None] = mapped_column(Text)
     moved_at: Mapped[datetime] = _now()
+
+
+# Phase 2: roles, MCP, grants, credentials -------------------------------------
+MCP_TRANSPORT = ENUM("local", "http", name="mcp_transport", schema=SCHEMA, create_type=False)
+MCP_TOOL_STATUS = ENUM("active", "removed", name="mcp_tool_status", schema=SCHEMA, create_type=False)
+GRANT_MODE = ENUM("explicit", "read_only", "all", name="grant_mode", schema=SCHEMA, create_type=False)
+CREDENTIAL_KIND = ENUM(
+    "bearer", "api_key", "basic", "env", "oauth2_client_credentials", "oauth2_refresh_token",
+    name="credential_kind", schema=SCHEMA, create_type=False,
+)  # fmt: skip
+CAM_ROLE = ENUM("platform_admin", "app_owner", name="cam_role", schema=SCHEMA, create_type=False)
+
+
+class RoleBinding(Base):
+    __tablename__ = "role_bindings"
+    __mapper_args__ = {"primary_key": ["principal", "role", "application_id"]}
+    principal: Mapped[str] = mapped_column(Text)
+    role: Mapped[str] = mapped_column(CAM_ROLE)
+    application_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("applications.id", ondelete="CASCADE")
+    )
+    granted_by: Mapped[str | None] = mapped_column(Text)
+    granted_at: Mapped[datetime] = _now()
+
+
+class McpServer(Base):
+    __tablename__ = "mcp_servers"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    name: Mapped[str] = mapped_column(Text, unique=True)
+    description: Mapped[str | None] = mapped_column(Text)
+    transport: Mapped[str] = mapped_column(MCP_TRANSPORT)
+    command: Mapped[str | None] = mapped_column(Text)
+    args: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'"))
+    cwd: Mapped[str | None] = mapped_column(Text)
+    env: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'"))
+    url: Mapped[str | None] = mapped_column(Text)
+    headers: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'"))
+    requires_auth: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    timeout_ms: Mapped[int] = mapped_column(Integer, server_default=text("30000"))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    config_hash: Mapped[str] = mapped_column(String(64))
+    last_discovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_discovery_error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = _now()
+    updated_at: Mapped[datetime] = _now()
+
+
+class McpServerTool(Base):
+    __tablename__ = "mcp_server_tools"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("mcp_servers.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(Text)
+    title: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    input_schema: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    output_schema: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    annotations: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    schema_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(MCP_TOOL_STATUS, server_default=text("'active'"))
+    first_seen_at: Mapped[datetime] = _now()
+    last_seen_at: Mapped[datetime] = _now()
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class McpDiscoveryRun(Base):
+    __tablename__ = "mcp_discovery_runs"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("mcp_servers.id", ondelete="CASCADE"))
+    auth_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    status: Mapped[str] = mapped_column(Text)
+    added: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    removed: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    changed: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    actor: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime] = _now()
+
+
+class ApplicationMcpServer(Base):
+    __tablename__ = "application_mcp_servers"
+    application_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("applications.id", ondelete="CASCADE"), primary_key=True
+    )
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="CASCADE"), primary_key=True
+    )
+    mode: Mapped[str] = mapped_column(GRANT_MODE, server_default=text("'explicit'"))
+    ceiling_mode: Mapped[str] = mapped_column(GRANT_MODE, server_default=text("'explicit'"))
+    owner_can_bind_credentials: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    made_available_by: Mapped[str | None] = mapped_column(Text)
+    granted_at: Mapped[datetime] = _now()
+
+
+class ApplicationMcpTool(Base):
+    __tablename__ = "application_mcp_tools"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["application_id", "mcp_server_id"],
+            ["application_mcp_servers.application_id", "application_mcp_servers.mcp_server_id"],
+            ondelete="CASCADE",
+        ),
+    )
+    application_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    allowed: Mapped[bool] = mapped_column(Boolean)
+    approved_schema_hash: Mapped[str | None] = mapped_column(String(64))
+    note: Mapped[str | None] = mapped_column(Text)
+    granted_by: Mapped[str | None] = mapped_column(Text)
+    granted_at: Mapped[datetime] = _now()
+
+
+class GrantHistory(Base):
+    __tablename__ = "grant_history"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    application_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    tool_name: Mapped[str | None] = mapped_column(Text)
+    change: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    changed_by: Mapped[str | None] = mapped_column(Text)
+    changed_at: Mapped[datetime] = _now()
+
+
+class Credential(Base):
+    __tablename__ = "credentials"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    name: Mapped[str] = mapped_column(Text, unique=True)
+    kind: Mapped[str] = mapped_column(CREDENTIAL_KIND)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary)
+    wrapped_dek: Mapped[bytes] = mapped_column(LargeBinary)
+    kek_id: Mapped[str] = mapped_column(Text)
+    enc_alg: Mapped[str] = mapped_column(Text, server_default=text("'AES-256-GCM'"))
+    public_meta: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    fingerprint: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    owner_application_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("applications.id", ondelete="CASCADE")
+    )
+    created_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class McpServerAuth(Base):
+    __tablename__ = "mcp_server_auth"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("mcp_servers.id", ondelete="CASCADE"))
+    application_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("applications.id", ondelete="CASCADE")
+    )
+    tenant_id: Mapped[str | None] = mapped_column(Text)
+    credential_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("credentials.id"))
+    injection: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+
+
+class CredentialEvent(Base):
+    __tablename__ = "credential_events"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    credential_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("credentials.id", ondelete="CASCADE"))
+    event: Mapped[str] = mapped_column(Text)
+    actor: Mapped[str | None] = mapped_column(Text)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    at: Mapped[datetime] = _now()
+
+
+class AgentVersionMcpServer(Base):
+    __tablename__ = "agent_version_mcp_servers"
+    agent_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("agent_versions.id", ondelete="CASCADE"), primary_key=True
+    )
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("mcp_servers.id"), primary_key=True)
+    server: Mapped[McpServer] = relationship(lazy="joined")
+    tools: Mapped[list[AgentVersionMcpTool]] = relationship(
+        lazy="selectin", cascade="all, delete-orphan", order_by="AgentVersionMcpTool.tool_name"
+    )
+
+
+class AgentVersionMcpTool(Base):
+    __tablename__ = "agent_version_mcp_tools"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["agent_version_id", "mcp_server_id"],
+            ["agent_version_mcp_servers.agent_version_id", "agent_version_mcp_servers.mcp_server_id"],
+            ondelete="CASCADE",
+        ),
+    )
+    agent_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    required: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))

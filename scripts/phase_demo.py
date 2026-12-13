@@ -60,8 +60,10 @@ class Report:
 
 
 def changes_table(r: Report, rep: ApplyReport) -> None:
-    r.table(["kind", "name", "action", "version", "detail"],
-            [[c.kind, c.name, c.action, c.version, c.detail] for c in rep.changes])  # fmt: skip
+    r.table(
+        ["kind", "name", "action", "version", "detail"],
+        [[c.kind, c.name, c.action, c.version, c.detail] for c in rep.changes],
+    )
 
 
 async def phase1(dsn: str, r: Report) -> None:
@@ -121,8 +123,10 @@ async def phase1(dsn: str, r: Report) -> None:
         )
         r.check("prod points at v1 again", (await am.agents.get("code-reader")).version == 1)
         hist = await am.agents.label_history("code-reader")
-        r.table(["label", "from", "to", "by", "reason"],
-                [[h["label"], h["from_version"], h["to_version"], h["moved_by"], h["reason"]] for h in hist])  # fmt: skip
+        r.table(
+            ["label", "from", "to", "by", "reason"],
+            [[h["label"], h["from_version"], h["to_version"], h["moved_by"], h["reason"]] for h in hist],
+        )
 
         r.h("6. Publishing is validated")
         try:
@@ -153,12 +157,233 @@ async def phase1(dsn: str, r: Report) -> None:
         r.check("direct UPDATE of a published version is refused", frozen)
 
 
-PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1}
+async def phase2(dsn: str, r: Report) -> None:
+    import base64
+    import secrets as pysecrets
+
+    from cam import LocalKeyring, NotAuthorizedError, generate_key
+    from cam.manager import open_admin
+    from cam.specs import CredentialSpec, McpAuthBinding, McpBinding, McpServerSpec, PromptSpec
+
+    settings = CamSettings(dsn=dsn)
+    admin_actor, owner_actor = "platform-admin@demo", "qa-owner@demo"
+    key_v1 = generate_key()
+    keys = LocalKeyring.from_string(f"v1:{key_v1}")
+    token = "demo-" + pysecrets.token_hex(12)
+    script = str(ROOT / "examples" / "mcp" / "issues_server.py")
+
+    def server(variant: str) -> McpServerSpec:
+        return McpServerSpec(
+            name="issues",
+            transport="local",
+            command=sys.executable,
+            args=[script],
+            env={"ISSUES_VARIANT": variant},
+            description="Demo issue tracker",
+            timeout_ms=30_000,
+        )
+
+    def statuses(tools: list[Any]) -> dict[str, str]:
+        return {t.name: t.app_status for t in tools}
+
+    r.h("1. Schema and the Phase 1 example")
+    await migrate.upgrade(dsn)
+    r.check(
+        "migrations applied",
+        await migrate.current(dsn) == migrate.head_revision(),
+        f"revision `{await migrate.current(dsn)}`",
+    )
+    await apply_definitions(EXAMPLES / "v1", settings=settings, actor="phase-demo")
+    async with open_admin(settings, actor=admin_actor, key_provider=keys) as admin:
+        if not await admin.bootstrap():
+            from cam.db.engine import Database
+            from cam.services.roles import RoleService
+
+            db = Database(dsn)
+            await RoleService(db).grant(admin_actor, "platform_admin", None, actor="phase-demo")
+            await db.dispose()
+        r.p(f"`{admin_actor}` is the platform admin.")
+
+        r.h("2. Register an MCP server and discover its tools")
+        await admin.upsert_server(server("1"))
+        try:
+            await admin.discover("issues")
+            r.check("discovery fails while no credential is bound", False)
+        except Exception as exc:
+            r.check("discovery fails while no credential is bound", True, f"`{str(exc)[:110]}`")
+
+        await admin.put_credential(
+            CredentialSpec(name="issues-bot", kind="env", secret={"ISSUES_API_TOKEN": token})
+        )
+        await admin.bind_auth(
+            McpAuthBinding(
+                server="issues",
+                credential="issues-bot",
+                injection={"env": {"ISSUES_API_TOKEN": "{{ secret.ISSUES_API_TOKEN }}"}},
+            )
+        )
+        rep = await admin.discover("issues")
+        r.check(
+            "discovery with the encrypted credential finds 4 tools",
+            rep.total_active == 4,
+            ", ".join(rep.added),
+        )
+
+    r.h("3. The credential is stored only as ciphertext")
+    async with AgentManager(
+        settings, application="qa-pipeline", actor=admin_actor, key_provider=keys, registry=ToolRegistry()
+    ) as am:
+        async with am.db.transaction() as s:
+            row = (
+                (await s.execute(text("SELECT * FROM credentials WHERE name = 'issues-bot'")))
+                .mappings()
+                .one()
+            )
+        raw = b"".join(v if isinstance(v, bytes) else str(v).encode() for v in row.values())
+        r.table(
+            ["column", "value"],
+            [
+                ["kind", row["kind"]],
+                ["kek_id", row["kek_id"]],
+                ["ciphertext", f"{len(row['ciphertext'])} bytes"],
+                ["nonce", f"{len(row['nonce'])} bytes"],
+                ["fingerprint", row["fingerprint"]],
+                ["public_meta", row["public_meta"]],
+            ],
+        )
+        r.check("the token appears nowhere in the stored row", token.encode() not in raw)
+
+        r.h("4. Make the server available to qa-pipeline, with limits")
+        await am.admin.make_available(
+            "qa-pipeline", "issues", ceiling_mode="read_only", owner_can_bind_credentials=True
+        )
+        await am.admin.grant_role(owner_actor, "app_owner", "qa-pipeline")
+        r.p(f"Ceiling `read_only`; `{owner_actor}` owns qa-pipeline.")
+
+    async with AgentManager(
+        settings, application="qa-pipeline", actor=owner_actor, key_provider=keys, registry=ToolRegistry()
+    ) as owner:
+        await owner.admin.set_mode("qa-pipeline", "issues", "read_only")
+        await owner.admin.allow_tools("qa-pipeline", "issues", ["add_comment"], note="triager posts findings")
+        await owner.admin.deny_tools("qa-pipeline", "issues", ["delete_issue"])
+        try:
+            await owner.admin.set_mode("qa-pipeline", "issues", "all")
+            r.check("owner cannot go above the ceiling", False)
+        except ValidationFailedError:
+            r.check("owner cannot go above the ceiling", True)
+        try:
+            await owner.admin.make_available("billing", "issues")
+            r.check("owner cannot make servers available", False)
+        except NotAuthorizedError:
+            r.check("owner cannot make servers available", True)
+
+        tools = await owner.mcp.list_tools("issues")
+        r.table(
+            ["tool", "read-only", "destructive", "qa-pipeline status"],
+            [[t.name, t.read_only, t.destructive, t.app_status] for t in tools],
+        )
+        r.check(
+            "statuses match the grant",
+            statuses(tools)
+            == {
+                "get_issue": "allowed",
+                "search_issues": "allowed",
+                "add_comment": "allowed",
+                "delete_issue": "denied",
+            },
+        )
+
+        r.h("5. Agents pick from what the application allows")
+        if "issue-triager" not in await owner.prompts.list():
+            await owner.prompts.create(
+                PromptSpec(name="issue-triager", template="Triage the issue and comment.")
+            )
+            await owner.prompts.set_label("issue-triager", "prod", version=1)
+        await owner.agents.save_draft(
+            AgentSpec(
+                name="issue-triager",
+                description="Reads an issue and posts triage notes",
+                model="gpt-5.4",
+                prompt="issue-triager@prod",
+                mcp_servers=[
+                    McpBinding(server="issues", tools=["get_issue", "add_comment"], required=["get_issue"])
+                ],
+            )
+        )
+        v = await owner.agents.publish("issue-triager", label="prod")
+        r.check("agent with allowed tools publishes", v.status == "published", f"issue-triager v{v.version}")
+        await owner.agents.save_draft(
+            AgentSpec(
+                name="issue-cleaner",
+                description="Deletes stale issues",
+                model="gpt-5.4",
+                prompt="issue-triager@prod",
+                mcp_servers=[McpBinding(server="issues", tools=["delete_issue"])],
+            )
+        )
+        try:
+            await owner.agents.publish("issue-cleaner")
+            r.check("agent with a denied tool is refused", False)
+        except ValidationFailedError as exc:
+            r.check("agent with a denied tool is refused", True, f"`{exc.problems[0]}`")
+
+    async with AgentManager(
+        settings,
+        application="billing",
+        actor=admin_actor,
+        key_provider=keys,
+        registry=ToolRegistry(),
+        create_application=True,
+    ) as billing:
+        r.check(
+            "another application sees the tools but may use none",
+            set(statuses(await billing.mcp.list_tools("issues")).values()) == {"not_granted"},
+        )
+
+    r.h("6. The server changes a tool behind your back")
+    async with AgentManager(
+        settings, application="qa-pipeline", actor=admin_actor, key_provider=keys, registry=ToolRegistry()
+    ) as am:
+        await am.admin.upsert_server(server("2"))
+        rep = await am.admin.discover("issues")
+        r.p(f"Discovery: added `{', '.join(rep.added)}`, changed `{', '.join(rep.changed)}`.")
+        access = (await am.agents.mcp_access("issue-triager@prod"))["issues"]
+        r.check(
+            "changed tool is blocked until re-approved",
+            access.get("add_comment") == "needs_review",
+            str(access),
+        )
+        r.check(
+            "new tool is not allowed automatically",
+            statuses(await am.mcp.list_tools("issues"))["link_issues"] == "not_allowed",
+        )
+        await am.admin.approve_schema("qa-pipeline", "issues", ["add_comment"])
+        access = (await am.agents.mcp_access("issue-triager@prod"))["issues"]
+        r.check(
+            "after re-approval the agent has its tools again",
+            set(access.values()) == {"allowed"},
+            str(access),
+        )
+
+    r.h("7. Rotate the master key")
+    key_v2 = generate_key()
+    both = LocalKeyring.from_string(f"v2:{key_v2},v1:{key_v1}")
+    async with open_admin(settings, actor=admin_actor, key_provider=both) as admin:
+        rk = await admin.rekey()
+        r.p(f"Re-wrapped {rk.moved} credential(s) under `{rk.kek_id}`.")
+    only_v2 = LocalKeyring.from_string(f"v2:{key_v2}")
+    async with open_admin(settings, actor=admin_actor, key_provider=only_v2) as admin:
+        rep = await admin.discover("issues")
+        r.check("discovery works with only the new key", rep.total_active == 5)
+    assert base64.b64decode(key_v1)  # keys never leave this process
+
+
+PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1, 2: phase2}
 
 
 async def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", type=int, default=1, choices=sorted(PHASES))
+    ap.add_argument("--phase", type=int, default=max(PHASES), choices=sorted(PHASES))
     ap.add_argument("--dsn", default=os.environ.get("CAM_DSN"))
     ap.add_argument("--report", default=os.environ.get("GITHUB_STEP_SUMMARY"))
     args = ap.parse_args()

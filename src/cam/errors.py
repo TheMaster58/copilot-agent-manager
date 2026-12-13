@@ -46,3 +46,15 @@ class ValidationFailedError(CamError):
 
 class ImmutableVersionError(CamError):
     """Attempt to change a version that is no longer a draft."""
+
+
+class NotAuthorizedError(CamError):
+    """The acting principal lacks the role this action needs."""
+
+
+class CredentialError(CamError):
+    """A credential could not be stored, opened or refreshed."""
+
+
+class DiscoveryError(CamError):
+    """An MCP server could not be reached or listed."""

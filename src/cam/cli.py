@@ -19,8 +19,9 @@ except ImportError as exc:  # pragma: no cover
 from cam.apply import apply_definitions
 from cam.db import migrate
 from cam.errors import CamError
-from cam.manager import AgentManager
+from cam.manager import AgentManager, open_admin
 from cam.registry.tools import ToolRegistry
+from cam.services.admin import AdminFacade
 from cam.settings import CamSettings
 
 T = TypeVar("T")
@@ -32,15 +33,26 @@ agents_app = typer.Typer(no_args_is_help=True, help="Agents and their versions."
 prompts_app = typer.Typer(no_args_is_help=True, help="Prompts and their versions.")
 skills_app = typer.Typer(no_args_is_help=True, help="Skills.")
 tools_app = typer.Typer(no_args_is_help=True, help="Tools.")
+mcp_app = typer.Typer(no_args_is_help=True, help="MCP servers, discovery and tool catalogs.")
+mcp_auth_app = typer.Typer(no_args_is_help=True, help="Bind encrypted credentials to MCP servers.")
+secrets_app = typer.Typer(
+    no_args_is_help=True, help="Encrypted credentials (values are read from prompts or stdin)."
+)
+admin_app = typer.Typer(no_args_is_help=True, help="Roles.")
+mcp_app.add_typer(mcp_auth_app, name="auth")
 for sub, name in [(db_app, "db"), (apps_app, "apps"), (agents_app, "agents"), (prompts_app, "prompts"),
-                  (skills_app, "skills"), (tools_app, "tools")]:  # fmt: skip
+                  (skills_app, "skills"), (tools_app, "tools"), (mcp_app, "mcp"), (secrets_app, "secrets"),
+                  (admin_app, "admin")]:  # fmt: skip
     app.add_typer(sub, name=name)
 
 console = Console()
 
 DsnOpt = Annotated[str | None, typer.Option("--dsn", help="Postgres DSN (default: $CAM_DSN)")]
 AppOpt = Annotated[str | None, typer.Option("--app", "-a", help="Application (default: $CAM_APPLICATION)")]
-ActorOpt = Annotated[str | None, typer.Option("--actor", help="Who is making the change (for audit)")]
+ActorOpt = Annotated[
+    str | None,
+    typer.Option("--actor", envvar="CAM_ACTOR", help="Who is acting (role checks, audit); $CAM_ACTOR"),
+]
 
 
 def _settings(dsn: str | None) -> CamSettings:
@@ -48,6 +60,22 @@ def _settings(dsn: str | None) -> CamSettings:
     if not value:
         raise typer.BadParameter("set CAM_DSN or pass --dsn")
     return CamSettings(dsn=value)
+
+
+@asynccontextmanager
+async def _admin(dsn: str | None, actor: str | None) -> AsyncIterator[AdminFacade]:
+    async with open_admin(_settings(dsn), actor=actor) as admin:
+        yield admin
+
+
+def _pairs(values: list[str] | None, what: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for v in values or []:
+        key, sep, val = v.partition("=")
+        if not sep or not key:
+            raise typer.BadParameter(f"{what} must look like NAME=VALUE, got {v!r}")
+        out[key] = val
+    return out
 
 
 def _run(coro_fn: Callable[[], Awaitable[T]]) -> T:
@@ -71,8 +99,18 @@ def _table(title: str, columns: list[str], rows: list[list[Any]]) -> None:
     for c in columns:
         t.add_column(c)
     for r in rows:
-        t.add_row(*["" if v is None else str(v) for v in r])
+        t.add_row(*[_cell(v) for v in r])
     console.print(t)
+
+
+def _cell(v: Any) -> str:
+    from datetime import datetime
+
+    if v is None:
+        return ""
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d %H:%M")
+    return str(v)
 
 
 # db --------------------------------------------------------------------------
@@ -333,6 +371,424 @@ def tools_list(app_: AppOpt = None, dsn: DsnOpt = None) -> None:
         ["name", "kind", "enabled", "description"],
         [[t.name, t.kind, t.enabled, t.description] for t in _run(go)],
     )
+
+
+# mcp -------------------------------------------------------------------------------
+@mcp_app.command("add")
+def mcp_add(
+    name: str,
+    transport: Annotated[str, typer.Option(help="local or http")] = "local",
+    command: str | None = None,
+    arg: Annotated[list[str] | None, typer.Option("--arg", help="repeat for each argument")] = None,
+    env: Annotated[list[str] | None, typer.Option("--env", help="NAME=VALUE, non-secret only")] = None,
+    url: str | None = None,
+    header: Annotated[list[str] | None, typer.Option("--header", help="NAME=VALUE, non-secret only")] = None,
+    description: str | None = None,
+    no_auth: Annotated[bool, typer.Option("--no-auth", help="the server needs no credential")] = False,
+    timeout_ms: int = 30_000,
+    discover: bool = False,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Register or update a shared MCP server (platform admin)."""
+    from cam.specs import McpServerSpec
+
+    spec = McpServerSpec(
+        name=name, transport=transport, command=command, args=arg or [], env=_pairs(env, "--env"), url=url,
+        headers=_pairs(header, "--header"), description=description, requires_auth=not no_auth, timeout_ms=timeout_ms,
+    )  # fmt: skip
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.upsert_server(spec, discover=discover)
+
+    info = _run(go)
+    console.print(f"MCP server {info.name} saved ({info.active_tools} tools in catalog)")
+
+
+@mcp_app.command("discover")
+def mcp_discover(
+    name: str,
+    app_: Annotated[str | None, typer.Option("--app", help="use this application's credential")] = None,
+    tenant: str | None = None,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Connect to the server, list every tool and update the catalog."""
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.discover(name, application=app_, tenant_id=tenant)
+
+    r = _run(go)
+    console.print(f"{r.server}: {r.total_active} tools; added {list(r.added) or '-'}, "
+                  f"changed {list(r.changed) or '-'}, removed {list(r.removed) or '-'}")  # fmt: skip
+
+
+@mcp_app.command("sync")
+def mcp_sync(dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    """Run discovery on every enabled server (schedule this, e.g. every 6 hours)."""
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.sync_all()
+
+    for name, result in _run(go).items():
+        console.print(f"{name}: {result if isinstance(result, str) else f'{result.total_active} tools'}")
+
+
+@mcp_app.command("list")
+def mcp_list(dsn: DsnOpt = None) -> None:
+    async def go() -> list[Any]:
+        from cam.db.engine import Database
+        from cam.services.mcp import McpService
+
+        db = Database(_settings(dsn).dsn)
+        try:
+            return await McpService(db).list()
+        finally:
+            await db.dispose()
+
+    _table("MCP servers", ["name", "transport", "target", "tools", "auth", "last discovered", "last error"],
+           [[s.name, s.transport, s.url or s.command, s.active_tools, "yes" if s.requires_auth else "no",
+             s.last_discovered_at, (s.last_discovery_error or {}).get("error")] for s in _run(go)])  # fmt: skip
+
+
+@mcp_app.command("tools")
+def mcp_tools(
+    server: Annotated[str | None, typer.Argument()] = None,
+    app_: AppOpt = None,
+    include_removed: bool = False,
+    dsn: DsnOpt = None,
+) -> None:
+    """Every tool a server exposes, with the application's status and the agents using it."""
+
+    async def go() -> list[Any]:
+        async with _manager(dsn, app_) as am:
+            return await am.mcp.list_tools(server, include_removed=include_removed)
+
+    def flag(v: bool | None) -> str:
+        return "yes" if v else ("no" if v is False else "?")
+
+    _table("MCP tools", ["server", "tool", "read-only", "destructive", "app status", "used by"],
+           [[t.server, t.name, flag(t.read_only), flag(t.destructive), t.app_status, ", ".join(t.used_by)]
+            for t in _run(go)])  # fmt: skip
+
+
+@mcp_app.command("history")
+def mcp_history(name: str, dsn: DsnOpt = None) -> None:
+    async def go() -> list[dict[str, Any]]:
+        from cam.db.engine import Database
+        from cam.services.mcp import McpService
+
+        db = Database(_settings(dsn).dsn)
+        try:
+            return await McpService(db).discovery_history(name)
+        finally:
+            await db.dispose()
+
+    _table(f"{name} discovery runs", ["when", "status", "added", "changed", "removed", "by", "error"],
+           [[h["at"], h["status"], ", ".join(h["added"]), ", ".join(h["changed"]), ", ".join(h["removed"]),
+             h["actor"], h["error"]] for h in _run(go)])  # fmt: skip
+
+
+@mcp_auth_app.command("bind")
+def mcp_auth_bind(
+    server: str,
+    credential: str,
+    env: Annotated[list[str] | None, typer.Option("--env", help="VAR={{ secret.field }}")] = None,
+    header: Annotated[
+        list[str] | None, typer.Option("--header", help="Name=Bearer {{ secret.token }}")
+    ] = None,
+    app_: Annotated[str | None, typer.Option("--app", help="bind for this application only")] = None,
+    tenant: str | None = None,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Tell cam how to send CREDENTIAL to SERVER (as env vars or headers)."""
+    from cam.specs import McpAuthBinding
+
+    injection: dict[str, dict[str, str]] = {}
+    if env:
+        injection["env"] = _pairs(env, "--env")
+    if header:
+        injection["headers"] = _pairs(header, "--header")
+    binding = McpAuthBinding(server=server, credential=credential, injection=injection, application=app_,
+                             tenant_id=tenant)  # fmt: skip
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.bind_auth(binding)
+
+    b = _run(go)
+    console.print(
+        f"bound {b.credential} to {b.server} ({', '.join(f'{k}: {v}' for k, v in b.targets.items())})"
+    )
+
+
+@mcp_auth_app.command("list")
+def mcp_auth_list(server: str | None = None, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _admin(dsn, actor) as admin:
+            return await admin.auth_bindings(server)
+
+    _table("credential bindings", ["id", "server", "application", "tenant", "credential", "sent as"],
+           [[b.id, b.server, b.application_id or "(default)", b.tenant_id, b.credential,
+             "; ".join(f"{k}: {', '.join(v)}" for k, v in b.targets.items())] for b in _run(go)])  # fmt: skip
+
+
+# secrets -----------------------------------------------------------------------------
+@secrets_app.command("new-key")
+def secrets_new_key(name: str = "v1") -> None:
+    """Print a new random master key entry for CAM_MASTER_KEYS (keep it out of Git)."""
+    from cam.crypto.keys import generate_key
+
+    console.print(f"{name}:{generate_key()}")
+
+
+@secrets_app.command("put")
+def secrets_put(
+    name: str,
+    kind: Annotated[
+        str, typer.Option(help="bearer, api_key, basic, env, oauth2_client_credentials, oauth2_refresh_token")
+    ],
+    field: Annotated[
+        list[str] | None, typer.Option("--field", help="secret field to prompt for (repeat)")
+    ] = None,
+    meta: Annotated[list[str] | None, typer.Option("--meta", help="non-secret NAME=VALUE (repeat)")] = None,
+    stdin_json: Annotated[
+        bool, typer.Option("--stdin-json", help="read the secret fields as JSON from stdin")
+    ] = False,
+    owner_app: Annotated[
+        str | None, typer.Option("--owner-app", help="credential belongs to this application")
+    ] = None,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Encrypt and store a credential. Values are never taken from command-line arguments."""
+    from cam.specs import CredentialSpec
+
+    secret = _read_secret(kind, field, stdin_json)
+    spec = CredentialSpec(name=name, kind=kind, secret=secret, public_meta=_pairs(meta, "--meta"))
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.put_credential(spec, owner_application=owner_app)
+
+    info = _run(go)
+    console.print(
+        f"stored {info.name} ({info.kind}) encrypted with {info.kek_id}; fingerprint {info.fingerprint}"
+    )
+
+
+@secrets_app.command("rotate")
+def secrets_rotate(
+    name: str,
+    field: Annotated[list[str] | None, typer.Option("--field")] = None,
+    stdin_json: Annotated[bool, typer.Option("--stdin-json")] = False,
+    kind: Annotated[
+        str, typer.Option(help="kind of the credential, to know which fields to ask for")
+    ] = "bearer",
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    secret = {k: v.get_secret_value() for k, v in _read_secret(kind, field, stdin_json).items()}
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.rotate_credential(name, secret)
+
+    info = _run(go)
+    console.print(f"rotated {info.name}: version {info.version}, fingerprint {info.fingerprint}")
+
+
+@secrets_app.command("revoke")
+def secrets_revoke(name: str, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.revoke_credential(name)
+
+    console.print(f"revoked {_run(go).name}")
+
+
+@secrets_app.command("list")
+def secrets_list(owner_app: str | None = None, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _admin(dsn, actor) as admin:
+            return await admin.credentials(owner_application=owner_app)
+
+    _table("credentials (no secret values are ever shown)", ["name", "kind", "version", "key", "fingerprint",
+           "expires", "revoked"], [[c.name, c.kind, c.version, c.kek_id, c.fingerprint, c.expires_at, c.revoked_at]
+                                   for c in _run(go)])  # fmt: skip
+
+
+@secrets_app.command("rekey")
+def secrets_rekey(to: str | None = None, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    """Re-wrap every data key under the newest key in CAM_MASTER_KEYS (or --to local:v3)."""
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.rekey(to_kek_id=to)
+
+    r = _run(go)
+    console.print(f"re-wrapped {r.moved} credentials under {r.kek_id}")
+    if r.failed:
+        console.print(f"[yellow]could not unwrap (old key missing?):[/yellow] {', '.join(r.failed)}")
+
+
+def _read_secret(kind: str, fields: list[str] | None, stdin_json: bool) -> dict[str, Any]:
+    import json
+    import sys
+
+    from pydantic import SecretStr
+
+    from cam.crypto.bundle import REQUIRED_SECRET
+
+    if stdin_json:
+        data = json.loads(sys.stdin.read())
+        if not isinstance(data, dict):
+            raise typer.BadParameter("stdin must hold a JSON object of secret fields")
+        return {str(k): SecretStr(str(v)) for k, v in data.items()}
+    names = fields or sorted(REQUIRED_SECRET.get(kind, ()))
+    if not names:
+        raise typer.BadParameter("name the secret fields with --field (or use --stdin-json)")
+    return {n: SecretStr(typer.prompt(n, hide_input=True)) for n in names}
+
+
+# apps: grants ----------------------------------------------------------------------------
+@apps_app.command("make-available")
+def apps_make_available(
+    application: str,
+    server: str,
+    ceiling: Annotated[str, typer.Option(help="highest mode the app owner may choose")] = "explicit",
+    mode: str = "explicit",
+    owner_can_bind: Annotated[bool, typer.Option(help="app owners may bind their own credentials")] = False,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Let APPLICATION use SERVER (platform admin)."""
+
+    async def go() -> None:
+        async with _admin(dsn, actor) as admin:
+            await admin.make_available(application, server, ceiling_mode=ceiling, mode=mode,  # type: ignore[arg-type]
+                                       owner_can_bind_credentials=owner_can_bind)  # fmt: skip
+
+    _run(go)
+    console.print(f"{server} is available to {application} (mode {mode}, ceiling {ceiling})")
+
+
+@apps_app.command("mode")
+def apps_mode(application: str, server: str, mode: str, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    """explicit: only listed tools; read_only: plus tools marked read-only; all: every tool."""
+
+    async def go() -> None:
+        async with _admin(dsn, actor) as admin:
+            await admin.set_mode(application, server, mode)  # type: ignore[arg-type]
+
+    _run(go)
+    console.print(f"{application} / {server}: mode {mode}")
+
+
+def _tool_cmd(verb: str) -> Callable[..., None]:
+    def cmd(
+        application: str, server: str, tools: list[str], note: str | None = None, dsn: DsnOpt = None,
+        actor: ActorOpt = None,
+    ) -> None:  # fmt: skip
+        async def go() -> None:
+            async with _admin(dsn, actor) as admin:
+                if verb == "allow":
+                    await admin.allow_tools(application, server, tools, note=note)
+                elif verb == "deny":
+                    await admin.deny_tools(application, server, tools, note=note)
+                elif verb == "approve":
+                    await admin.approve_schema(application, server, tools)
+                else:
+                    await admin.clear_tools(application, server, tools)
+
+        _run(go)
+        console.print(f"{verb}: {', '.join(tools)} on {server} for {application}")
+
+    cmd.__doc__ = {
+        "allow": "Allow tools (records the schema you approved).",
+        "deny": "Deny tools, whatever the mode says.",
+        "approve": "Re-approve tools whose schema changed.",
+        "clear": "Remove allow/deny rules so the mode decides.",
+    }[verb]
+    return cmd
+
+
+for _verb in ("allow", "deny", "approve", "clear"):
+    apps_app.command(_verb)(_tool_cmd(_verb))
+
+
+@apps_app.command("grants")
+def apps_grants(application: str, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _admin(dsn, actor) as admin:
+            return await admin.grants(application)
+
+    _table(f"{application}: MCP grants", ["server", "mode", "ceiling", "owner binds creds", "allowed", "denied"],
+           [[g.server, g.mode, g.ceiling_mode, g.owner_can_bind_credentials, ", ".join(g.allowed),
+             ", ".join(g.denied)] for g in _run(go)])  # fmt: skip
+
+
+@apps_app.command("grant-history")
+def apps_grant_history(application: str, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    async def go() -> list[dict[str, Any]]:
+        async with _admin(dsn, actor) as admin:
+            return await admin.grant_history(application)
+
+    _table(f"{application}: grant history", ["when", "server", "tool", "change", "by"],
+           [[h["at"], h["server"], h["tool"], h["change"], h["by"]] for h in _run(go)])  # fmt: skip
+
+
+# admin: roles --------------------------------------------------------------------------------
+@admin_app.command("bootstrap")
+def admin_bootstrap(principal: str, dsn: DsnOpt = None) -> None:
+    """Make PRINCIPAL the first platform admin. Works only while no roles exist."""
+
+    async def go() -> bool:
+        async with _admin(dsn, principal) as admin:
+            return await admin.bootstrap(principal)
+
+    console.print(
+        f"{principal} is now a platform admin" if _run(go) else "roles already exist; nothing changed"
+    )
+
+
+@admin_app.command("grant-role")
+def admin_grant_role(
+    principal: str, role: str, app_: AppOpt = None, dsn: DsnOpt = None, actor: ActorOpt = None
+) -> None:
+    """ROLE is platform_admin or app_owner (app_owner needs --app)."""
+
+    async def go() -> None:
+        async with _admin(dsn, actor) as admin:
+            await admin.grant_role(principal, role, app_)
+
+    _run(go)
+    console.print(f"{principal}: {role}{f' of {app_}' if app_ else ''}")
+
+
+@admin_app.command("roles")
+def admin_roles(dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _admin(dsn, actor) as admin:
+            return await admin.roles()
+
+    _table("roles", ["principal", "role", "application"], [list(r) for r in _run(go)])
+
+
+@agents_app.command("mcp-access")
+def agents_mcp_access(ref: str, app_: AppOpt = None, dsn: DsnOpt = None) -> None:
+    """The MCP tools an agent version pins, and whether each is allowed right now."""
+
+    async def go() -> dict[str, dict[str, str]]:
+        async with _manager(dsn, app_) as am:
+            return await am.agents.mcp_access(ref)
+
+    _table(f"{ref}: MCP access", ["server", "tool", "status"],
+           [[srv, t, st] for srv, tools in _run(go).items() for t, st in tools.items()])  # fmt: skip
 
 
 def main() -> None:
