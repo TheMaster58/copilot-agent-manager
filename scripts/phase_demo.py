@@ -444,16 +444,6 @@ def explain_copilot_error(exc: Exception) -> str:
     return text_[:300]
 
 
-def pick_model(wanted: str, models: list[dict[str, Any]]) -> str:
-    ids = [m["id"] for m in models]
-    if not ids or wanted in ids:
-        return wanted
-    cheap = sorted(
-        models, key=lambda m: (m["multiplier"] is None, m["multiplier"] or 0, "mini" not in m["id"])
-    )
-    return str(cheap[0]["id"])
-
-
 async def phase3(dsn: str, r: Report) -> None:
     import json
     import secrets as pysecrets
@@ -604,22 +594,46 @@ async def phase3(dsn: str, r: Report) -> None:
             )
             return
         try:
+            client = await am.clients.client()
+            status = await client.get_auth_status()
+            r.p(
+                f"Signed in as `{status.login}` ({status.auth_type}); {status.status_message or 'no message'}."
+            )
             models = await am.clients.models()
-            r.p("Models this token can use: " + ", ".join(f"`{m['id']}`" for m in models[:12]))
+            r.p(
+                "Models this token can use: "
+                + (", ".join(f"`{m['id']}`" for m in models[:12]) or "none listed")
+            )
         except Exception as exc:
             r.check("token accepted by Copilot", False, f"`{explain_copilot_error(exc)}`")
             return
-        r.check("token accepted by Copilot", True, f"{len(models)} models available")
-        chosen = pick_model(model, models)
-        if chosen != model:
-            r.p(
-                f"`{model}` is not available to this account, so the demo uses `{chosen}` "
-                "(set CAM_DEMO_MODEL to choose another)."
+        r.check("token accepted by Copilot", bool(status.is_authenticated), f"{len(models)} models listed")
+
+        # Try the requested model, then what the account lists, then common names. An unavailable
+        # model fails before any inference, so these attempts cost no premium requests.
+        candidates = list(
+            dict.fromkeys(
+                [model, *[m["id"] for m in models][:3], "auto", "gpt-5-mini", "gpt-4.1", "claude-haiku-4.5"]
             )
-            await publish_agents(am, chosen)
-        live = await am.run_agent(
-            "test-planner", "Plan two tests for issue PROJ-1.", output=Plan, timeout_s=240
         )
+        tried: list[str] = []
+        live = None
+        for candidate in candidates:
+            if candidate != model or tried:
+                await publish_agents(am, candidate)
+            tried.append(candidate)
+            live = await am.run_agent(
+                "test-planner", "Plan two tests for issue PROJ-1.", output=Plan, timeout_s=240
+            )
+            if live.ok or "is not available" not in (live.error or ""):
+                break
+        assert live is not None
+        r.p(f"Models tried: {', '.join(f'`{t}`' for t in tried)}.")
+        if not live.ok and "is not available" in (live.error or ""):
+            r.p(
+                "No model was available. Check that Copilot is enabled for this account at "
+                "github.com/settings/copilot (Copilot Free needs to be switched on once)."
+            )
         events = await am.runs.events(live.run_id)
         tools_used = [e["data"].get("tool_name") for e in events if e["type"] == "tool.execution_start"]
         r.table(
