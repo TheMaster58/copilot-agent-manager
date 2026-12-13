@@ -1,0 +1,41 @@
+# Phase 1 example: a small QA application with a planner and a code-reader sub-agent.
+application: qa-pipeline
+display_name: QA pipeline
+tools:
+  builtin: [view, grep, glob]
+prompts:
+  - name: code-reader
+    template: You read application source code and explain how a feature behaves. Never edit files.
+    labels: [prod]
+  - name: test-planner
+    template_file: prompts/test-planner.md
+    variables_schema:
+      type: object
+      properties:
+        product: {type: string, default: the web app}
+    labels: [prod]
+skills:
+  - path: skills/test-design
+    labels: [prod]
+agents:
+  - name: code-reader
+    description: Reads application source to explain how a feature behaves
+    model: gpt-5.4
+    prompt: code-reader@prod
+    tools: [view, grep, glob]
+    labels: [prod]
+  - name: test-planner
+    description: Turns a requirement into a prioritised test plan
+    model: gpt-5.4
+    prompt: test-planner@prod
+    skills: [test-design@prod]
+    subagents:
+      - agent: code-reader@prod
+    output_schema:
+      type: object
+      required: [cases]
+      properties:
+        cases:
+          type: array
+          items: {type: object, required: [title], properties: {title: {type: string}}}
+    labels: [prod]
