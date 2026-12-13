@@ -27,12 +27,16 @@ def template_problems(template: str, variables_schema: dict[str, Any]) -> list[s
     except TemplateSyntaxError as exc:
         return [f"template syntax error on line {exc.lineno}: {exc.message}"]
     try:
-        compiled.render(**sample_variables(variables_schema))
+        compiled.render(**sample_variables(variables_schema), run=RUN_CONTEXT_SAMPLE)
     except UndefinedError as exc:
         return [f"template uses a variable with no default in variables_schema: {exc.message}"]
     except Exception as exc:  # the sandbox may raise SecurityError or TypeError
         return [f"template failed to render: {exc}"]
     return []
+
+
+RUN_CONTEXT_SAMPLE = {"id": "00000000-0000-0000-0000-000000000000", "tenant": None, "input": "example input"}
+"""Prompts may use ``{{ run.id }}``, ``{{ run.tenant }}`` and ``{{ run.input }}``."""
 
 
 def sample_variables(schema: dict[str, Any]) -> dict[str, Any]:

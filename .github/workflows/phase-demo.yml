@@ -8,8 +8,8 @@ on:
       phase:
         description: Which phase to demo
         type: choice
-        options: ["2", "1"]
-        default: "2"
+        options: ["3", "2", "1"]
+        default: "3"
   pull_request:
 
 permissions:
@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2"]') }}
+        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3"]') }}
     services:
       postgres:
         image: postgres:16
@@ -44,6 +44,9 @@ jobs:
       - run: uv venv && uv pip install -e ".[cli]"
       - name: Run the demo
         run: uv run python scripts/phase_demo.py --phase "${{ matrix.phase }}"
+        env:
+          # Only phase 3 talks to Copilot (a few premium requests per run).
+          COPILOT_GITHUB_TOKEN: ${{ matrix.phase == '3' && secrets.COPILOT_GITHUB_TOKEN || '' }}
       - name: Try the CLI on the demo data (phase 1)
         if: always() && matrix.phase == '1'
         run: |
@@ -67,5 +70,16 @@ jobs:
             uv run cam agents mcp-access issue-triager --app qa-pipeline
             uv run cam secrets list --actor platform-admin@demo
             uv run cam mcp history issues
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Try the CLI on the demo data (phase 3)
+        if: always() && matrix.phase == '3'
+        run: |
+          {
+            echo "### CLI output"
+            echo '```'
+            uv run cam runs list --app qa-runtime
+            uv run cam runs show latest --app qa-runtime
+            uv run cam runs events latest --app qa-runtime
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

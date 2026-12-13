@@ -1,0 +1,161 @@
+"""A scripted stand-in for ``copilot.CopilotClient``, for tests without a model.
+
+    async def script(session: FakeSession, prompt: str) -> str:
+        child = session.start_subagent("code-reader")
+        await session.call_tool("read_repo_file", {"path": "a.py"}, agent_id=child)
+        session.usage(input_tokens=100, output_tokens=20)
+        return '{"cases": []}'
+
+    am = AgentManager(settings, application="x", copilot_client_factory=lambda: FakeCopilotClient(script))
+
+``create_session`` checks its keyword arguments against the real SDK's signature
+when ``microsoft-copilot-sdk`` is installed, so option-name mistakes fail tests.
+"""
+
+from __future__ import annotations
+
+import inspect
+import itertools
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+
+Script = Callable[["FakeSession", str], Awaitable[str]]
+
+
+@dataclass
+class FakeEvent:
+    type: str
+    data: Any
+    agent_id: str | None = None
+
+
+@dataclass
+class ToolCallRecord:
+    name: str
+    args: dict[str, Any]
+    agent_id: str | None
+    allowed: bool
+    result: str | None
+
+
+class FakeSession:
+    def __init__(self, client: FakeCopilotClient, kwargs: dict[str, Any]) -> None:
+        self.client = client
+        self.kwargs = kwargs
+        self.session_id = kwargs.get("session_id")
+        self._handlers: list[Callable[[Any], None]] = []
+        self.calls: list[ToolCallRecord] = []
+        self.prompts: list[str] = []
+        self.disconnected = False
+        self._ids = itertools.count(1)
+        tools = (kwargs.get("tools") or {}).get("definitions") or []
+        self._tools = {t.name: t for t in tools}
+        self._hooks = ((kwargs.get("hooks") or {}).get("handlers")) or {}
+
+    def on(self, handler: Callable[[Any], None]) -> Callable[[], None]:
+        self._handlers.append(handler)
+        return lambda: self._handlers.remove(handler)
+
+    def emit(self, type_: str, data: dict[str, Any] | None = None, agent_id: str | None = None) -> None:
+        ev = FakeEvent(type_, data or {}, agent_id)
+        for h in list(self._handlers):
+            h(ev)
+
+    def start_subagent(self, name: str) -> str:
+        agent_id = f"agent-{next(self._ids)}"
+        self.emit("subagent.started", {"agent_name": name, "agent_display_name": name}, agent_id=agent_id)
+        return agent_id
+
+    def finish_subagent(self, agent_id: str, name: str, total_tokens: int = 0) -> None:
+        self.emit("subagent.completed", {"agent_name": name, "total_tokens": total_tokens}, agent_id=agent_id)
+
+    def usage(self, input_tokens: int, output_tokens: int, agent_id: str | None = None) -> None:
+        self.emit("assistant.usage", {"input_tokens": input_tokens, "output_tokens": output_tokens}, agent_id)
+
+    async def call_tool(self, name: str, args: dict[str, Any], *, agent_id: str | None = None,
+                        agent_type: str | None = None) -> str | None:  # fmt: skip
+        """Run the pre-tool hook, then the custom tool's handler (MCP tools return a canned result)."""
+        call_id = f"call-{next(self._ids)}"
+        hook = self._hooks.get("on_pre_tool_use")
+        hook_input = {"toolName": name, "toolArgs": args, "toolCallId": call_id}
+        if agent_id:
+            hook_input["agentId"] = agent_id
+        if agent_type:
+            hook_input["agentType"] = agent_type
+        decision = await hook(hook_input, {}) if hook else None
+        if decision and decision.get("permissionDecision") == "deny":
+            self.calls.append(ToolCallRecord(name, args, agent_id, False, None))
+            self.emit("tool.execution_complete", {"tool_call_id": call_id, "success": False}, agent_id)
+            return None
+        self.emit(
+            "tool.execution_start", {"tool_call_id": call_id, "tool_name": name, "arguments": args}, agent_id
+        )
+        result: str | None
+        if name in self._tools:
+            invocation = SimpleNamespace(
+                session_id=self.session_id,
+                tool_call_id=call_id,
+                tool_name=name,
+                arguments=args,
+                agent_id=agent_id,
+            )
+            out = await self._tools[name].handler(invocation)
+            result = out.text_result_for_llm
+        else:
+            result = f"{name} ok"
+        post = self._hooks.get("on_post_tool_use")
+        if post:
+            changed = await post({"toolName": name, "toolResult": result, "toolCallId": call_id}, {})
+            if changed:
+                result = changed["modifiedResult"]
+        self.calls.append(ToolCallRecord(name, args, agent_id, True, result))
+        self.emit(
+            "tool.execution_complete", {"tool_call_id": call_id, "success": True, "result": result}, agent_id
+        )
+        return result
+
+    async def send_and_wait(self, prompt: str, *, response_schema: Any = None, **_: Any) -> FakeEvent:
+        self.prompts.append(prompt)
+        text = await self.client.script(self, prompt)
+        self.emit("assistant.message", {"content": text})
+        self.emit("session.idle", {})
+        return FakeEvent("assistant.message", SimpleNamespace(content=text))
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+@dataclass
+class FakeCopilotClient:
+    script: Script
+    sessions: list[FakeSession] = field(default_factory=list)
+    started: bool = False
+    models_available: list[str] = field(default_factory=lambda: ["fake-model"])
+
+    async def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.started = False
+
+    async def list_models(self) -> list[Any]:
+        return [SimpleNamespace(id=m, name=m, billing=None) for m in self.models_available]
+
+    async def create_session(self, **kwargs: Any) -> FakeSession:
+        _check_against_sdk(kwargs)
+        session = FakeSession(self, kwargs)
+        self.sessions.append(session)
+        return session
+
+
+def _check_against_sdk(kwargs: dict[str, Any]) -> None:
+    try:
+        from copilot import CopilotClient
+    except ImportError:  # pragma: no cover
+        return
+    params = set(inspect.signature(CopilotClient.create_session).parameters) - {"self"}
+    unknown = set(kwargs) - params
+    if unknown:
+        raise TypeError(f"create_session() got unexpected options: {sorted(unknown)}")

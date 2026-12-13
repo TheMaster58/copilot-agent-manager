@@ -25,6 +25,18 @@ class ToolNotRegisteredError(CamError):
 
 
 @dataclass(frozen=True, slots=True)
+class ToolContext:
+    """Passed to every tool function as its second argument."""
+
+    agent_run_id: Any
+    application: str
+    agent_name: str
+    tenant_id: str | None
+    tool_call_id: str | None
+    actor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RegisteredTool:
     name: str
     description: str
