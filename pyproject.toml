@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "copilot-agent-manager"
+version = "0.1.0"
+description = "Manage Microsoft Copilot SDK agents, tools, MCP servers, skills and prompt versions in Postgres, and run them as pipelines."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [{ name = "TheMaster58" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Framework :: AsyncIO",
+  "Typing :: Typed",
+]
+dependencies = [
+  "sqlalchemy[asyncio]>=2.0.30",
+  "asyncpg>=0.29",
+  "alembic>=1.13",
+  "pydantic>=2.11",
+  "pydantic-settings>=2.3",
+  "jinja2>=3.1",
+  "jsonschema>=4.22",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+cli = ["typer>=0.12", "rich>=13.7"]
+dev = [
+  "copilot-agent-manager[cli]",
+  "pytest>=8.2",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.6",
+  "mypy>=1.11",
+  "types-PyYAML",
+  "types-jsonschema",
+]
+local-pg = ["pgserver>=0.1.4"]
+
+[project.scripts]
+cam = "cam.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cam"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+filterwarnings = ["ignore:XDG_RUNTIME_DIR"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]
+ignore = ["RUF012"]
+
+[tool.ruff.lint.pycodestyle]
+max-line-length = 125
+
+[tool.ruff.lint.per-file-ignores]
+"src/cam/db/migrations/versions/*" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
+exclude = ["src/cam/db/migrations/"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg.*", "pgserver.*"]
+ignore_missing_imports = true

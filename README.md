@@ -1,5 +1,104 @@
-# copilot-agent-manager
+# copilot-agent-manager (`cam`)
 
-A Python library for managing Microsoft Copilot SDK agents, tools, MCP servers, skills and prompt versions in Postgres.
+A Python library for building pipelines of AI agents on the
+[Microsoft Copilot SDK 2.0](https://pypi.org/project/microsoft-copilot-sdk/).
+Agents, prompts, tools, skills and (soon) MCP servers are stored and versioned in
+Postgres, so the projects that use them can publish, label and roll back agents
+without redeploying code.
 
-Work in progress: each delivery phase arrives as a pull request.
+> Status: **Phase 1 – registry**. Running agents arrives in Phase 3. See the
+> [roadmap](#roadmap).
+
+## What Phase 1 gives you
+
+- **Applications.** Each project that uses cam is an application; everything below belongs to one.
+- **Prompts and skills** with immutable versions and movable labels (`prod`, `staging`, …).
+- **Tools**: builtin SDK tools and your own Python functions (`@cam.tool`), registered per application.
+- **Agents** with drafts, validated publishing, labels and rollback. An agent version pins the
+  exact prompt and skill versions it was published with, plus its tools and sub-agents.
+- **`cam apply`**: keep definitions in YAML in Git and apply them; unchanged items are left alone.
+- **Postgres schema** in its own `agent_manager` schema, managed by Alembic migrations that do not
+  clash with your own.
+
+## Install
+
+```bash
+pip install "copilot-agent-manager[cli] @ git+https://github.com/TheMaster58/copilot-agent-manager"
+export CAM_DSN="postgresql://user:password@localhost:5432/mydb"
+cam db upgrade
+```
+
+## Quick start (YAML)
+
+```yaml
+# cam.yaml
+application: qa-pipeline
+tools:
+  builtin: [view, grep, glob]
+prompts:
+  - name: code-reader
+    template: "You read source code and explain behaviour. Never edit files."
+    labels: [prod]
+agents:
+  - name: code-reader
+    description: Reads application source to explain how a feature behaves
+    model: gpt-5.4
+    prompt: code-reader@prod
+    tools: [view, grep, glob]
+    labels: [prod]
+```
+
+```bash
+cam apply cam.yaml            # creates the app, prompt v1, agent v1, labels
+cam agents list --app qa-pipeline
+cam agents show code-reader --app qa-pipeline
+cam agents label code-reader prod --version 1 --app qa-pipeline   # roll back by moving a label
+```
+
+## Quick start (Python)
+
+```python
+import asyncio
+import cam
+from cam.specs import AgentSpec, ApplicationSpec, PromptSpec
+
+async def main() -> None:
+    async with cam.AgentManager.from_settings(application="qa-pipeline", create_application=True) as am:
+        p = await am.prompts.create(PromptSpec(name="planner", template="You plan tests for {{ product }}."))
+        await am.prompts.set_label("planner", "prod", version=p.version)
+        await am.tools.register_builtins(["view", "grep"])
+        await am.agents.save_draft(AgentSpec(
+            name="planner", description="Plans tests", model="gpt-5.4",
+            prompt="planner@prod", tools=["view", "grep"]))
+        v = await am.agents.publish("planner", label="prod")
+        print(v.name, v.version, v.status)
+
+asyncio.run(main())
+```
+
+## Development
+
+```bash
+uv venv && . .venv/bin/activate
+uv pip install -e ".[dev,local-pg]"
+pytest            # starts an embedded Postgres when CAM_TEST_DSN is not set
+ruff check . && mypy src
+```
+
+## Roadmap
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| 1 | Registry: applications, prompts, skills, tools, agents, labels, `cam apply` | ✅ this release |
+| 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | next |
+| 3 | Runtime: run agents and sub-agents through the Copilot SDK | |
+| 4 | Pipelines | |
+| 5 | Durability: workers, resume, approvals | |
+| 6 | Hardening: telemetry, KMS, load tests | |
+
+Each phase ships with a **Phase demo** workflow (Actions → Phase demo → Run workflow) that runs an
+end-to-end scenario and writes the results to the run summary.
+
+## License
+
+MIT

@@ -1,0 +1,54 @@
+name: Phase demo
+
+# Run from the Actions tab (Phase demo -> Run workflow), including from the GitHub mobile app.
+# It also runs on every pull request. The results appear on the run's Summary page.
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Which phase to demo
+        type: choice
+        options: ["1"]
+        default: "1"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    name: Phase ${{ inputs.phase || '1' }} demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CAM_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv venv && uv pip install -e ".[cli]"
+      - name: Run the demo
+        run: uv run python scripts/phase_demo.py --phase "${{ inputs.phase || '1' }}"
+      - name: Try the CLI on the demo data
+        if: always()
+        run: |
+          {
+            echo "### CLI output"
+            echo '```'
+            uv run cam agents list --app qa-pipeline
+            uv run cam agents show test-planner --app qa-pipeline
+            uv run cam agents history code-reader --app qa-pipeline
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        env:
+          COLUMNS: "100"
