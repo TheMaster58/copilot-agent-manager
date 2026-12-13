@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -63,6 +64,21 @@ def _jsonable(value: Any) -> Any:
     if hasattr(value, "to_dict"):
         return _jsonable(value.to_dict())
     return str(value)
+
+
+_CAMEL = re.compile(r"(?<!^)(?=[A-Z])")
+
+
+def _snake_keys(value: Any) -> Any:
+    """SDK event data uses camelCase keys (toolName, inputTokens); cam stores snake_case."""
+    if isinstance(value, dict):
+        return {
+            (_CAMEL.sub("_", k).lower() if isinstance(k, str) else k): _snake_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_snake_keys(v) for v in value]
+    return value
 
 
 def _scrub(value: Any, secrets: tuple[str, ...]) -> Any:
@@ -157,7 +173,7 @@ class EventRecorder:
         data = _jsonable(data_obj) if data_obj is not None else {}
         if not isinstance(data, dict):
             data = {"value": data}
-        data = _scrub(data, self._scrub)
+        data = _scrub(_snake_keys(data), self._scrub)
         self._track(etype, agent_id, data)
         self.record(etype, data, sdk_agent_id=agent_id)
 

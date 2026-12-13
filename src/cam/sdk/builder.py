@@ -135,9 +135,14 @@ class PolicyPermissionHandler:
     """Approves a permission request only for a tool the calling agent was given."""
 
     def __init__(
-        self, root: ResolvedAgent, allowed: dict[str, frozenset[str]], agent_of: Callable[[Any], str]
+        self,
+        root: ResolvedAgent,
+        allowed: dict[str, frozenset[str]],
+        agent_of: Callable[[Any], str],
+        on_decision: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._root = root
+        self._on_decision = on_decision
         self._allowed = allowed
         self._agent_of = agent_of
         self._policies = {a.name: a.permission_policy for a in root.all_agents()}
@@ -161,6 +166,11 @@ class PolicyPermissionHandler:
             names = [t for t in PERMISSION_KIND_TOOLS.get(kind, ()) if t in union]
         ok = any(self._decide(agent, n) for n in names)
         self.decisions.append((agent, names[0] if names else kind, ok))
+        if self._on_decision is not None:
+            detail = {"agent": agent, "request": kind, "tool": names[0] if names else None, "approved": ok}
+            if kind == "PermissionRequestMcp":
+                detail["server_name"], detail["tool_name"] = request.server_name, request.tool_name
+            self._on_decision(detail)
         if ok:
             return PermissionDecisionApproveOnce()
         return PermissionDecisionReject(
@@ -184,6 +194,7 @@ class SessionConfigBuilder:
         agent_names: Callable[[str | None], str],
         on_tool_call: Callable[[str, str, str, bool], None] | None = None,
         on_scope_denied: Callable[[str, str], None] | None = None,
+        on_permission: Callable[[dict[str, Any]], None] | None = None,
     ) -> BuiltSession:
         scrub = tuple(sorted({s for inj in injected.values() for s in inj.scrub}, key=len, reverse=True))
         agents = root.all_agents()
@@ -307,7 +318,9 @@ class SessionConfigBuilder:
         if scrub:
             handlers["on_post_tool_use"] = post_tool_use
         kwargs["hooks"] = {"handlers": handlers}
-        kwargs["permissions"] = {"on_request": PolicyPermissionHandler(root, allowed, agent_of)}
+        kwargs["permissions"] = {
+            "on_request": PolicyPermissionHandler(root, allowed, agent_of, on_permission)
+        }
 
         return BuiltSession(kwargs=kwargs, scrub=scrub, allowed_by_agent=allowed, mcp_names=mcp_names)
 

@@ -636,6 +636,27 @@ async def phase3(dsn: str, r: Report) -> None:
             )
         events = await am.runs.events(live.run_id)
         tools_used = [e["data"].get("tool_name") for e in events if e["type"] == "tool.execution_start"]
+        by_call = {e["tool_call_id"]: e for e in events if e["type"] == "tool.execution_complete"}
+        rows = []
+        for e in events:
+            if e["type"] == "tool.execution_start":
+                done = by_call.get(e["tool_call_id"], {}).get("data", {})
+                err = done.get("error")
+                rows.append(
+                    [
+                        e["agent"],
+                        e["data"].get("tool_name"),
+                        json.dumps(e["data"].get("arguments"))[:60],
+                        done.get("success"),
+                        (json.dumps(err) if err else "")[:140],
+                    ]
+                )
+            elif e["type"] in ("cam.permission", "cam.mcp_scope_denied"):
+                rows.append(
+                    [e["agent"], e["type"], json.dumps(e["data"])[:60], e["data"].get("approved"), ""]
+                )
+        if rows:
+            r.table(["agent", "tool / decision", "arguments", "success", "error"], rows[:30])
         r.table(
             ["result", "value"],
             [

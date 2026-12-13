@@ -83,3 +83,15 @@ def test_strict_schema_for_structured_output() -> None:
     cleaned = strip_optional_nulls(answer, original)
     assert cleaned == {"title": "t", "steps": [{"action": "a"}]}
     assert Plan.model_validate(cleaned).priority == 3
+
+
+def test_sdk_event_keys_are_stored_in_snake_case() -> None:
+    from cam.runtime.events import _snake_keys
+
+    data = {"toolName": "issues-get_issue", "toolCallId": "c1", "inputTokens": 5, "nested": [{"agentName": "x"}]}
+    assert _snake_keys(data) == {
+        "tool_name": "issues-get_issue",
+        "tool_call_id": "c1",
+        "input_tokens": 5,
+        "nested": [{"agent_name": "x"}],
+    }

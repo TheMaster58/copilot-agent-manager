@@ -161,6 +161,7 @@ class AgentRunner:
             root, prompts, ctx, application=self._app, injected=injected, skill_dirs=skill_dirs,
             agent_names=lambda aid: recorder.agent_names.get(aid or "", root.name),
             on_scope_denied=lambda agent, tool: recorder.record("cam.mcp_scope_denied", {"agent": agent, "tool": tool}),
+            on_permission=lambda d: recorder.record("cam.permission", d),
         )  # fmt: skip
 
         started = time.monotonic()
