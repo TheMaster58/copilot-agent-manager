@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "copilot-agent-manager"
-version = "0.1.0"
+version = "0.2.0"
 description = "Manage Microsoft Copilot SDK agents, tools, MCP servers, skills and prompt versions in Postgres, and run them as pipelines."
 readme = "README.md"
 license = "MIT"
@@ -27,6 +27,9 @@ dependencies = [
   "jinja2>=3.1",
   "jsonschema>=4.22",
   "pyyaml>=6.0",
+  "cryptography>=43",
+  "httpx>=0.27",
+  "mcp>=2.3,<3",
 ]
 
 [project.optional-dependencies]
@@ -76,5 +79,5 @@ plugins = ["pydantic.mypy"]
 exclude = ["src/cam/db/migrations/"]
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*", "pgserver.*"]
+module = ["asyncpg.*", "pgserver.*", "httpx2.*"]
 ignore_missing_imports = true

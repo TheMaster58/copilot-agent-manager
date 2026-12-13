@@ -16,7 +16,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from cam import AgentManager, CamSettings, ToolRegistry
+from cam import AgentManager, CamSettings, LocalKeyring, ToolRegistry, generate_key
 from cam.db import migrate
 from cam.settings import normalise_dsn
 
@@ -76,4 +76,22 @@ async def am(dsn: str, registry: ToolRegistry) -> AsyncIterator[AgentManager]:
     async with AgentManager(
         CamSettings(dsn=dsn), application=app, registry=registry, create_application=True
     ) as manager:
+        yield manager
+
+
+@pytest.fixture
+def keys() -> LocalKeyring:
+    return LocalKeyring.from_string(f"v1:{generate_key()}")
+
+
+@pytest.fixture
+async def admin_am(dsn: str, registry: ToolRegistry, keys: LocalKeyring) -> AsyncIterator[AgentManager]:
+    """A manager whose actor is a platform admin, with a fresh application."""
+    app = f"test-{uuid.uuid4().hex[:10]}"
+    actor = f"admin-{uuid.uuid4().hex[:6]}@example.com"
+    async with AgentManager(
+        CamSettings(dsn=dsn), application=app, registry=registry, create_application=True, actor=actor,
+        key_provider=keys,
+    ) as manager:  # fmt: skip
+        await manager._roles.grant(actor, "platform_admin", None, actor="test")
         yield manager

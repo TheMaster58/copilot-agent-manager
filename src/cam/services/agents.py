@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -17,13 +18,14 @@ from cam.db import models as m
 from cam.db.engine import Database
 from cam.errors import CamError, NotFoundError, ValidationFailedError
 from cam.hashing import content_hash
+from cam.mcp.scoping import ToolScope
 from cam.refs import check_label, parse_ref
 from cam.registry.tools import ToolRegistry
 from cam.services._common import application_id, next_version, record_label_move, template_problems
 from cam.services.prompts import resolve_prompt_version
 from cam.services.skills import resolve_skill_version
 from cam.specs import AgentSpec
-from cam.views import AgentSummary, AgentVersionInfo, SubAgentInfo
+from cam.views import AgentSummary, AgentVersionInfo, McpBindingInfo, SubAgentInfo
 
 
 class AgentService:
@@ -89,6 +91,23 @@ class AgentService:
                     continue
                 children.append((pos, child, sub))
 
+            mcp_rows: list[tuple[m.McpServer, list[str], set[str]]] = []
+            for binding in spec.mcp_servers:
+                srv = await s.scalar(select(m.McpServer).where(m.McpServer.name == binding.server))
+                if srv is None:
+                    problems.append(f"MCP server {binding.server!r} does not exist")
+                    continue
+                grant = await s.get(m.ApplicationMcpServer, (app_id, srv.id))
+                if grant is None or not grant.enabled:
+                    problems.append(
+                        f"MCP server {binding.server!r} is not available to application {self._app!r}"
+                    )
+                    continue
+                if any(r[0].id == srv.id for r in mcp_rows):
+                    problems.append(f"MCP server {binding.server!r} is listed twice")
+                    continue
+                mcp_rows.append((srv, list(dict.fromkeys(binding.tools)), set(binding.required)))
+
             if spec.output_schema is not None:
                 problems.extend(_schema_problems(spec.output_schema))
             if problems:
@@ -146,6 +165,16 @@ class AgentService:
                 skills=[
                     m.AgentVersionSkill(skill_id=sk.id, skill_ref=ref, skill_version_id=sv.id)
                     for ref, sk, sv in skills
+                ],
+                mcp_servers=[
+                    m.AgentVersionMcpServer(
+                        mcp_server_id=srv.id,
+                        tools=[
+                            m.AgentVersionMcpTool(mcp_server_id=srv.id, tool_name=t, required=t in required)
+                            for t in tools
+                        ],
+                    )
+                    for srv, tools, required in mcp_rows
                 ],
                 subagents=[
                     m.AgentVersionSubagent(
@@ -229,7 +258,9 @@ class AgentService:
                 b.skill_version_id = sv.id
             await s.flush()
 
+            mcp_problems = await self._pin_mcp_tools(s, app_id, av)
             problems, child_pins = await self._publish_problems(s, app_id, agent, av, pv)
+            problems = mcp_problems + problems
             if problems:
                 raise ValidationFailedError(f"agent {name}:{av.version}", problems)
 
@@ -317,6 +348,14 @@ class AgentService:
             "permission_policy": av.permission_policy,
             "provider_ref": av.provider_ref,
             "tools": sorted(b.tool.name for b in av.tools),
+            "mcp": sorted(
+                (
+                    b.server.name,
+                    sorted(t.tool_name for t in b.tools),
+                    sorted(t.tool_name for t in b.tools if t.required),
+                )
+                for b in av.mcp_servers
+            ),
             "skills": sorted((b.skill.name, str(b.skill_version_id)) for b in av.skills),
             "subagents": [
                 {
@@ -362,7 +401,7 @@ class AgentService:
             await s.flush()
             return await self._info(s, agent, av)
 
-    async def label_history(self, name: str) -> list[dict[str, Any]]:
+    async def label_history(self, name: str) -> builtins.list[dict[str, Any]]:
         async with self._db.transaction() as s:
             app_id = await application_id(s, self._app)
             agent = await self._agent(s, app_id, name)
@@ -465,7 +504,7 @@ class AgentService:
         """Fields that differ between two versions: ``{field: (value_in_a, value_in_b)}``."""
         va, vb = await self.get(f"{name}:{a}"), await self.get(f"{name}:{b}")
         fields = (
-            "description", "model", "reasoning_effort", "prompt", "prompt_version", "tools",
+            "description", "model", "reasoning_effort", "prompt", "prompt_version", "tools", "mcp",
             "skills", "subagents", "output_schema",
         )  # fmt: skip
         return {f: (getattr(va, f), getattr(vb, f)) for f in fields if getattr(va, f) != getattr(vb, f)}
@@ -476,6 +515,63 @@ class AgentService:
             agent = await self._agent(s, app_id, name, lock=True)
             await s.execute(delete(m.AgentLabel).where(m.AgentLabel.agent_id == agent.id))
             agent.archived_at = datetime.now(UTC)
+
+    async def mcp_access(self, ref: str) -> dict[str, dict[str, str]]:
+        """For each MCP server an agent version binds: ``{tool: status}`` right now.
+
+        Only tools whose status is ``allowed`` would be given to a session.
+        """
+        info = await self.get(ref)
+        async with self._db.transaction() as s:
+            app_id = await application_id(s, self._app)
+        return await ToolScope(self._db).effective(info.id, app_id)
+
+    async def _pin_mcp_tools(
+        self, s: AsyncSession, app_id: uuid.UUID, av: m.AgentVersion
+    ) -> builtins.list[str]:
+        """Expand ['*'] to what the application allows now, then check every pinned tool."""
+        problems: builtins.list[str] = []
+        for b in av.mcp_servers:
+            statuses = await ToolScope.allowed_names(s, app_id, b.mcp_server_id)
+            names = [t.tool_name for t in b.tools]
+            if names == ["*"]:
+                b.tools.clear()
+                await s.flush()
+                allowed = sorted(n for n, st in statuses.items() if st == "allowed")
+                if not allowed:
+                    problems.append(
+                        f"MCP server {b.server.name!r}: the application allows no tools, so '*' is empty"
+                    )
+                b.tools.extend(
+                    m.AgentVersionMcpTool(mcp_server_id=b.mcp_server_id, tool_name=n, required=False)
+                    for n in allowed
+                )
+                await s.flush()
+                continue
+            for t in b.tools:
+                status = statuses.get(t.tool_name, "unknown")
+                if status != "allowed":
+                    hint = {
+                        "unknown": "the server does not expose it (run discovery?)",
+                        "removed": "the server no longer exposes it",
+                        "not_granted": "the server is not available to this application",
+                        "denied": "the application denies it",
+                        "not_allowed": "the application has not allowed it",
+                        "needs_review": "its schema changed since it was approved; re-approve it",
+                    }.get(status, status)
+                    problems.append(f"MCP tool {b.server.name}-{t.tool_name}: {status} ({hint})")
+            if b.server.requires_auth:
+                bound = await s.scalar(
+                    select(m.McpServerAuth.id)
+                    .where(
+                        m.McpServerAuth.mcp_server_id == b.mcp_server_id,
+                        (m.McpServerAuth.application_id == app_id) | m.McpServerAuth.application_id.is_(None),
+                    )
+                    .limit(1)
+                )
+                if bound is None:
+                    problems.append(f"MCP server {b.server.name!r} needs a credential and none is bound")
+        return problems
 
     # -- internals --------------------------------------------------------------
     async def _agent(self, s: AsyncSession, app_id: uuid.UUID, name: str, *, lock: bool = False) -> m.Agent:
@@ -563,6 +659,14 @@ class AgentService:
                     description_override=sub.description_override,
                 )
             )
+        mcp = tuple(
+            McpBindingInfo(
+                server=b.server.name,
+                tools=tuple(t.tool_name for t in b.tools),
+                required=tuple(t.tool_name for t in b.tools if t.required),
+            )
+            for b in sorted(av.mcp_servers, key=lambda b: b.server.name)
+        )
         labels = await s.scalars(select(m.AgentLabel.label).where(m.AgentLabel.agent_version_id == av.id))
         return AgentVersionInfo(
             agent=agent.name,
@@ -583,6 +687,7 @@ class AgentService:
             created_at=av.created_at,
             published_at=av.published_at,
             labels=tuple(sorted(labels)),
+            mcp=mcp,
         )
 
 

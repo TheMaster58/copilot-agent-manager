@@ -63,6 +63,13 @@ class SubAgentInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class McpBindingInfo:
+    server: str
+    tools: tuple[str, ...]
+    required: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AgentVersionInfo:
     agent: str
     version: int
@@ -82,6 +89,7 @@ class AgentVersionInfo:
     created_at: datetime
     published_at: datetime | None
     labels: tuple[str, ...] = ()
+    mcp: tuple[McpBindingInfo, ...] = ()
     reused: bool = False
     """True when publish found an identical published version and returned it."""
 

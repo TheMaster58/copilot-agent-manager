@@ -6,8 +6,8 @@ Agents, prompts, tools, skills and (soon) MCP servers are stored and versioned i
 Postgres, so the projects that use them can publish, label and roll back agents
 without redeploying code.
 
-> Status: **Phase 1 – registry**. Running agents arrives in Phase 3. See the
-> [roadmap](#roadmap).
+> Status: **Phase 2 – MCP servers and encrypted credentials**. Running agents arrives in
+> Phase 3. See the [roadmap](#roadmap).
 
 ## What Phase 1 gives you
 
@@ -19,6 +19,34 @@ without redeploying code.
 - **`cam apply`**: keep definitions in YAML in Git and apply them; unchanged items are left alone.
 - **Postgres schema** in its own `agent_manager` schema, managed by Alembic migrations that do not
   clash with your own.
+
+## What Phase 2 adds
+
+- **MCP servers** (local or HTTP), shared across applications. Secrets are refused in their config.
+- **Discovery**: cam connects to each server with the official MCP client, lists every tool and keeps a
+  catalog with added, removed and changed tools (`cam mcp discover`, `cam mcp sync`).
+- **Three layers of limits**: the server catalog → what each **application** may use (grant mode
+  `explicit` / `read_only` / `all`, plus allow and deny rules) → what each **agent** pins at publish.
+  A tool whose schema changes after approval is blocked until someone re-approves it.
+- **Encrypted credentials in Postgres**: AES-256-GCM with a fresh data key per write, wrapped by a
+  master key that never enters the database (`CAM_MASTER_KEYS`). Bearer, API key, basic, env and
+  OAuth (client credentials, refresh token with automatic renewal). Rotation and master-key rekeying.
+- **Roles**: platform admins manage servers and set a ceiling per application; application owners
+  manage their own app's tools and credentials within it.
+
+```bash
+cam secrets new-key                          # put the output in CAM_MASTER_KEYS (not in Git)
+cam admin bootstrap you@example.com          # first platform admin
+export CAM_ACTOR=you@example.com
+cam mcp add issues --transport local --command python --arg server.py
+cam secrets put issues-bot --kind env --field ISSUES_API_TOKEN      # prompts, hidden
+cam mcp auth bind issues issues-bot --env 'ISSUES_API_TOKEN={{ secret.ISSUES_API_TOKEN }}'
+cam mcp discover issues
+cam apps make-available qa-pipeline issues --ceiling read_only
+cam apps mode qa-pipeline issues read_only
+cam apps allow qa-pipeline issues add_comment
+cam mcp tools issues --app qa-pipeline       # every tool, with the app's status and the agents using it
+```
 
 ## Install
 
@@ -89,9 +117,9 @@ ruff check . && mypy src
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| 1 | Registry: applications, prompts, skills, tools, agents, labels, `cam apply` | ✅ this release |
-| 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | next |
-| 3 | Runtime: run agents and sub-agents through the Copilot SDK | |
+| 1 | Registry: applications, prompts, skills, tools, agents, labels, `cam apply` | ✅ v0.1.0 |
+| 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | ✅ this release |
+| 3 | Runtime: run agents and sub-agents through the Copilot SDK | next |
 | 4 | Pipelines | |
 | 5 | Durability: workers, resume, approvals | |
 | 6 | Hardening: telemetry, KMS, load tests | |
