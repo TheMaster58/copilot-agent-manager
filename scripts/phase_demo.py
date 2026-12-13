@@ -431,6 +431,19 @@ async def publish_agents(am: AgentManager, model: str) -> Any:
     return await am.agents.publish("test-planner", label="prod")
 
 
+def explain_copilot_error(exc: Exception) -> str:
+    """Pull the human-readable reason out of a Copilot runtime error."""
+    import re as _re
+
+    text_ = str(exc)
+    body = _re.search(r'"body":"((?:[^"\\]|\\.)*)"', text_)
+    status = _re.search(r'"status":(\d+)', text_)
+    if body:
+        reason = body.group(1).replace('\\"', '"').replace("\\n", " ").strip()
+        return f"HTTP {status.group(1) if status else '?'}: {reason}"
+    return text_[:300]
+
+
 def pick_model(wanted: str, models: list[dict[str, Any]]) -> str:
     ids = [m["id"] for m in models]
     if not ids or wanted in ids:
@@ -594,7 +607,7 @@ async def phase3(dsn: str, r: Report) -> None:
             models = await am.clients.models()
             r.p("Models this token can use: " + ", ".join(f"`{m['id']}`" for m in models[:12]))
         except Exception as exc:
-            r.check("token accepted by Copilot", False, f"`{str(exc)[:200]}`")
+            r.check("token accepted by Copilot", False, f"`{explain_copilot_error(exc)}`")
             return
         r.check("token accepted by Copilot", True, f"{len(models)} models available")
         chosen = pick_model(model, models)
