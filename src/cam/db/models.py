@@ -447,3 +447,50 @@ class AgentVersionMcpTool(Base):
     mcp_server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     tool_name: Mapped[str] = mapped_column(Text, primary_key=True)
     required: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+
+
+# Phase 3: runs -------------------------------------------------------------------
+RUN_STATUS = ENUM(
+    "pending", "running", "waiting", "succeeded", "failed", "cancelled",
+    name="run_status", schema=SCHEMA, create_type=False,
+)  # fmt: skip
+
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    application_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"))
+    agent_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_versions.id"))
+    step_run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    sdk_session_id: Mapped[str] = mapped_column(Text, unique=True)
+    status: Mapped[str] = mapped_column(RUN_STATUS, server_default=text("'running'"))
+    tenant_id: Mapped[str | None] = mapped_column(Text)
+    actor: Mapped[str | None] = mapped_column(Text)
+    input: Mapped[str] = mapped_column(Text)
+    vars: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    resolved_spec: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    output_text: Mapped[str | None] = mapped_column(Text)
+    output_json: Mapped[Any | None] = mapped_column(JSONB)
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    input_tokens: Mapped[int | None] = mapped_column(Integer)
+    output_tokens: Mapped[int | None] = mapped_column(Integer)
+    total_tool_calls: Mapped[int | None] = mapped_column(Integer)
+    subagent_runs: Mapped[int | None] = mapped_column(Integer)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    started_at: Mapped[datetime] = _now()
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RunEvent(Base):
+    __tablename__ = "run_events"
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), primary_key=True
+    )
+    agent_run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    seq: Mapped[int] = mapped_column(Integer)
+    type: Mapped[str] = mapped_column(Text)
+    sdk_agent_id: Mapped[str | None] = mapped_column(Text)
+    agent_name: Mapped[str | None] = mapped_column(Text)
+    tool_call_id: Mapped[str | None] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)

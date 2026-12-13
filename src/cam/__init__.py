@@ -14,10 +14,10 @@ from cam.errors import (
     ValidationFailedError,
 )
 from cam.manager import AgentManager
-from cam.registry.tools import RegisteredTool, ToolRegistry, default_registry, tool
+from cam.registry.tools import RegisteredTool, ToolContext, ToolRegistry, default_registry, tool
 from cam.settings import CamSettings
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AgentManager",
@@ -34,6 +34,7 @@ __all__ = [
     "NotFoundError",
     "RegisteredTool",
     "SchemaOutOfDateError",
+    "ToolContext",
     "ToolRegistry",
     "ValidationFailedError",
     "__version__",

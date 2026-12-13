@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from cam import AgentManager, CamSettings, ToolRegistry, ValidationFailedError
@@ -378,7 +379,325 @@ async def phase2(dsn: str, r: Report) -> None:
     assert base64.b64decode(key_v1)  # keys never leave this process
 
 
-PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1, 2: phase2}
+class RepoFile(BaseModel):
+    path: str = Field(description="Path inside the demo repository, e.g. login.py")
+
+
+class PlannedCase(BaseModel):
+    title: str
+    expected: str
+
+
+class Plan(BaseModel):
+    cases: list[PlannedCase]
+
+
+async def read_repo_file(params: RepoFile, ctx: Any) -> str:
+    """Custom tool for the code-reader sub-agent: reads examples/demo_repo/<path>."""
+    root = (ROOT / "examples" / "demo_repo").resolve()
+    target = (root / params.path).resolve()
+    if root not in target.parents or not target.is_file():
+        return f"no such file: {params.path}"
+    return target.read_text(encoding="utf-8")
+
+
+async def publish_agents(am: AgentManager, model: str) -> Any:
+    from cam.specs import McpBinding, SubAgentRef
+
+    await am.agents.save_draft(
+        AgentSpec(
+            name="code-reader",
+            description="Reads the application's source code (login.py and others) and explains "
+            "exactly how it behaves",
+            model=model,
+            prompt="reader@prod",
+            tools=["read_repo_file"],
+        )
+    )
+    await am.agents.publish("code-reader", label="prod")
+    await am.agents.save_draft(
+        AgentSpec(
+            name="test-planner",
+            description="Turns an issue into a short test plan",
+            model=model,
+            prompt="planner@prod",
+            mcp_servers=[
+                McpBinding(server="issues", tools=["get_issue", "search_issues"], required=["get_issue"])
+            ],
+            subagents=[SubAgentRef(agent="code-reader@prod")],
+            output_schema=Plan.model_json_schema(),
+        )
+    )
+    return await am.agents.publish("test-planner", label="prod")
+
+
+def explain_copilot_error(exc: Exception) -> str:
+    """Pull the human-readable reason out of a Copilot runtime error."""
+    import re as _re
+
+    text_ = str(exc)
+    body = _re.search(r'"body":"((?:[^"\\]|\\.)*)"', text_)
+    status = _re.search(r'"status":(\d+)', text_)
+    if body:
+        reason = body.group(1).replace('\\"', '"').replace("\\n", " ").strip()
+        return f"HTTP {status.group(1) if status else '?'}: {reason}"
+    return text_[:300]
+
+
+async def phase3(dsn: str, r: Report) -> None:
+    import json
+    import secrets as pysecrets
+
+    from cam import LocalKeyring, generate_key
+    from cam.manager import open_admin
+    from cam.sdk.builder import describe
+    from cam.specs import CredentialSpec, McpAuthBinding, McpServerSpec, PromptSpec
+    from cam.testing.fakes import FakeCopilotClient, FakeSession
+
+    token = "demo-" + pysecrets.token_hex(12)
+    keys = LocalKeyring.from_string(f"v1:{generate_key()}")
+    admin_actor = "platform-admin@demo"
+    script = str(ROOT / "examples" / "mcp" / "issues_server.py")
+    model = os.environ.get("CAM_DEMO_MODEL", "auto")
+
+    r.h("1. Set up: MCP server, credential, grant, a custom tool and two agents")
+    await migrate.upgrade(dsn)
+    registry = ToolRegistry()
+    registry.register(read_repo_file, description="Read a file from the application's repository")
+    settings = CamSettings(dsn=dsn)
+    async with open_admin(settings, actor=admin_actor, key_provider=keys) as admin:
+        if not await admin.bootstrap():
+            from cam.db.engine import Database
+            from cam.services.roles import RoleService
+
+            db = Database(dsn)
+            await RoleService(db).grant(admin_actor, "platform_admin", None, actor="phase-demo")
+            await db.dispose()
+        await admin.upsert_server(
+            McpServerSpec(
+                name="issues", transport="local", command=sys.executable, args=[script], timeout_ms=30_000
+            )
+        )
+        try:
+            await admin.put_credential(
+                CredentialSpec(name="issues-bot", kind="env", secret={"ISSUES_API_TOKEN": token})
+            )
+            await admin.bind_auth(
+                McpAuthBinding(
+                    server="issues",
+                    credential="issues-bot",
+                    injection={"env": {"ISSUES_API_TOKEN": "{{ secret.ISSUES_API_TOKEN }}"}},
+                )
+            )
+        except Exception:
+            await admin.rotate_credential("issues-bot", {"ISSUES_API_TOKEN": token})
+        await admin.discover("issues")
+
+    async with AgentManager(
+        settings,
+        application="qa-runtime",
+        actor=admin_actor,
+        key_provider=keys,
+        registry=registry,
+        create_application=True,
+    ) as am:
+        await am.admin.make_available("qa-runtime", "issues", ceiling_mode="read_only", mode="read_only")
+        await am.tools.register_builtins(["view"])
+        for name, template in [
+            (
+                "reader",
+                "You are code-reader. Use read_repo_file to read source files and explain precisely how the "
+                "code behaves. Never guess file contents.",
+            ),
+            (
+                "planner",
+                "You are test-planner for {{ product }}. Read the issue with the issues tool, ask the "
+                "code-reader sub-agent how the relevant code behaves, then reply with JSON only.",
+            ),
+        ]:
+            info = await am.prompts.new_version(
+                PromptSpec(
+                    name=name,
+                    template=template,
+                    variables_schema={
+                        "type": "object",
+                        "properties": {"product": {"type": "string", "default": "the app"}},
+                    },
+                )
+            )
+            await am.prompts.set_label(name, "prod", version=info.version)
+        planner = await publish_agents(am, model)
+        r.p(
+            f"`test-planner` v{planner.version} (model `{model}`) with MCP tools `issues-get_issue`, "
+            "`issues-search_issues` and sub-agent `code-reader` (custom tool `read_repo_file`)."
+        )
+
+        r.h("2. A run with a scripted model (free, no Copilot call)")
+        captured: dict[str, Any] = {}
+
+        async def fake_script(session: FakeSession, prompt: str) -> str:
+            captured.update(session.kwargs)
+            await session.call_tool("issues-get_issue", {"key": "PROJ-1"})
+            child = session.start_subagent("code-reader")
+            await session.call_tool("read_repo_file", {"path": "login.py"}, agent_id=child)
+            await session.call_tool(
+                "issues-get_issue", {"key": "PROJ-2"}, agent_id=child
+            )  # not code-reader's tool
+            await session.call_tool("issues-delete_issue", {"key": "PROJ-1"})  # never granted
+            session.finish_subagent(child, "code-reader")
+            return json.dumps({"cases": [{"title": "empty password", "expected": "ValueError"}]})
+
+        real_factory = am.clients._factory
+        am.clients._factory = lambda: FakeCopilotClient(fake_script)
+        fake = await am.run_agent("test-planner", "Plan tests for issue PROJ-1", output=Plan)
+        await am.clients.stop()
+        am.clients._factory = real_factory
+        k = describe(captured)
+        r.table(
+            ["session option", "value"],
+            [
+                ["available_tools", ", ".join(k["tools"]["available_tools"])],
+                ["sub-agent code-reader tools", ", ".join(k["agents"]["definitions"][0]["tools"])],
+                ["hidden from main agent", ", ".join(k["agents"]["default"]["excluded_tools"])],
+                ["MCP server env (names only)", ", ".join(k["mcp"]["servers"]["issues"]["env"])],
+            ],
+        )
+        denied = [e for e in await am.runs.events(fake.run_id) if e["type"] == "cam.mcp_scope_denied"]
+        r.check(
+            "scripted run succeeded with a validated plan",
+            fake.ok and isinstance(fake.data, Plan),
+            fake.error or "",
+        )
+        r.check(
+            "sub-agent and out-of-scope MCP calls were denied",
+            len(denied) == 2,
+            ", ".join(f"{e['data']['agent']} → {e['data']['tool']}" for e in denied),
+        )
+        async with am.db.transaction() as s:
+            dump = " ".join(
+                x[0]
+                for x in (
+                    await s.execute(
+                        text("SELECT r::text FROM agent_runs r UNION ALL SELECT e::text FROM run_events e")
+                    )
+                ).all()
+            )
+        r.check("no run record or event contains the MCP credential", token not in dump)
+
+        r.h("3. A live run through the Copilot SDK")
+        if not am.clients.token:
+            r.p("`COPILOT_GITHUB_TOKEN` is not set, so the live run was skipped.")
+            r.check(
+                "Copilot token available",
+                not os.environ.get("GITHUB_ACTIONS"),
+                "add the COPILOT_GITHUB_TOKEN repository secret",
+            )
+            return
+        try:
+            client = await am.clients.client()
+            status = await client.get_auth_status()
+            r.p(
+                f"Signed in as `{status.login}` ({status.auth_type}); {status.status_message or 'no message'}."
+            )
+            models = await am.clients.models()
+            r.p(
+                "Models this token can use: "
+                + (", ".join(f"`{m['id']}`" for m in models[:12]) or "none listed")
+            )
+        except Exception as exc:
+            r.check("token accepted by Copilot", False, f"`{explain_copilot_error(exc)}`")
+            return
+        r.check("token accepted by Copilot", bool(status.is_authenticated), f"{len(models)} models listed")
+
+        # Try the requested model, then what the account lists, then common names. An unavailable
+        # model fails before any inference, so these attempts cost no premium requests.
+        candidates = list(
+            dict.fromkeys(
+                [model, *[m["id"] for m in models][:3], "auto", "gpt-5-mini", "gpt-4.1", "claude-haiku-4.5"]
+            )
+        )
+        tried: list[str] = []
+        live = None
+        for candidate in candidates:
+            if candidate != model or tried:
+                await publish_agents(am, candidate)
+            tried.append(candidate)
+            live = await am.run_agent(
+                "test-planner", "Plan two tests for issue PROJ-1.", output=Plan, timeout_s=240
+            )
+            if live.ok or "is not available" not in (live.error or ""):
+                break
+        assert live is not None
+        r.p(f"Models tried: {', '.join(f'`{t}`' for t in tried)}.")
+        if not live.ok and "is not available" in (live.error or ""):
+            r.p(
+                "No model was available. Check that Copilot is enabled for this account at "
+                "github.com/settings/copilot (Copilot Free needs to be switched on once)."
+            )
+        events = await am.runs.events(live.run_id)
+        tools_used = [e["data"].get("tool_name") for e in events if e["type"] == "tool.execution_start"]
+        by_call = {e["tool_call_id"]: e for e in events if e["type"] == "tool.execution_complete"}
+        rows = []
+        for e in events:
+            if e["type"] == "tool.execution_start":
+                done = by_call.get(e["tool_call_id"], {}).get("data", {})
+                err = done.get("error")
+                rows.append(
+                    [
+                        e["agent"],
+                        e["data"].get("tool_name"),
+                        json.dumps(e["data"].get("arguments"))[:60],
+                        done.get("success"),
+                        (json.dumps(err) if err else "")[:140],
+                    ]
+                )
+            elif e["type"] in ("cam.permission", "cam.mcp_scope_denied"):
+                rows.append(
+                    [e["agent"], e["type"], json.dumps(e["data"])[:60], e["data"].get("approved"), ""]
+                )
+        if rows:
+            r.table(["agent", "tool / decision", "arguments", "success", "error"], rows[:30])
+        r.table(
+            ["result", "value"],
+            [
+                ["status", live.status],
+                ["error", live.error or ""],
+                ["duration", f"{live.duration_ms} ms"],
+                ["tokens in / out", f"{live.input_tokens} / {live.output_tokens}"],
+                ["tool calls", ", ".join(str(t) for t in tools_used)],
+                ["sub-agents used", ", ".join(live.subagents_used) or "none"],
+            ],
+        )
+        if live.data is not None:
+            r.table(["test case", "expected"], [[c.title, c.expected] for c in live.data.cases])
+        r.check(
+            "live run succeeded with output matching the schema",
+            live.ok and isinstance(live.data, Plan),
+            live.error or "",
+        )
+        mcp_calls = [
+            by_call.get(e["tool_call_id"], {}).get("data", {}).get("success")
+            for e in events
+            if e["type"] == "tool.execution_start" and str(e["data"].get("tool_name")).startswith("issues-")
+        ]
+        r.check("the agent called the MCP issue tool", bool(mcp_calls))
+        r.check("cam approved the MCP call and it returned data", any(ok is True for ok in mcp_calls))
+        task_calls = [
+            by_call.get(e["tool_call_id"], {}).get("data", {})
+            for e in events
+            if e["type"] == "tool.execution_start" and e["data"].get("tool_name") == "task"
+        ]
+        if task_calls:
+            r.check(
+                "the delegation to code-reader completed",
+                any(d.get("success") is True for d in task_calls),
+                next((json.dumps(d.get("error"))[:140] for d in task_calls if d.get("error")), ""),
+            )
+        if not live.subagents_used:
+            r.p("Note: the model chose not to delegate to `code-reader` this time; that choice is the SDK's.")
+
+
+PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1, 2: phase2, 3: phase3}
 
 
 async def main() -> int:

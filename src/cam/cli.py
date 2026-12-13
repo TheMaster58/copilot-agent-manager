@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -39,10 +40,11 @@ secrets_app = typer.Typer(
     no_args_is_help=True, help="Encrypted credentials (values are read from prompts or stdin)."
 )
 admin_app = typer.Typer(no_args_is_help=True, help="Roles.")
+runs_app = typer.Typer(no_args_is_help=True, help="Agent runs and their events.")
 mcp_app.add_typer(mcp_auth_app, name="auth")
 for sub, name in [(db_app, "db"), (apps_app, "apps"), (agents_app, "agents"), (prompts_app, "prompts"),
                   (skills_app, "skills"), (tools_app, "tools"), (mcp_app, "mcp"), (secrets_app, "secrets"),
-                  (admin_app, "admin")]:  # fmt: skip
+                  (admin_app, "admin"), (runs_app, "runs")]:  # fmt: skip
     app.add_typer(sub, name=name)
 
 console = Console()
@@ -789,6 +791,105 @@ def agents_mcp_access(ref: str, app_: AppOpt = None, dsn: DsnOpt = None) -> None
 
     _table(f"{ref}: MCP access", ["server", "tool", "status"],
            [[srv, t, st] for srv, tools in _run(go).items() for t, st in tools.items()])  # fmt: skip
+
+
+@agents_app.command("run")
+def agents_run(
+    ref: str,
+    prompt: str,
+    var: Annotated[
+        list[str] | None, typer.Option("--var", help="prompt variable NAME=VALUE (repeat)")
+    ] = None,
+    tenant: str | None = None,
+    timeout_s: float | None = None,
+    app_: AppOpt = None,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Run an agent once through the Copilot SDK (needs COPILOT_GITHUB_TOKEN; uses premium requests)."""
+
+    async def go() -> Any:
+        async with AgentManager.from_settings(_settings(dsn), application=app_, actor=actor,
+                                              registry=ToolRegistry()) as am:  # fmt: skip
+            return await am.run_agent(
+                ref, prompt, vars=_pairs(var, "--var"), tenant_id=tenant, timeout_s=timeout_s
+            )
+
+    r = _run(go)
+    console.print(f"run {r.run_id}: {r.status} in {r.duration_ms} ms, tokens {r.input_tokens}+{r.output_tokens}, "
+                  f"tool calls {r.tool_calls}, sub-agents {', '.join(r.subagents_used) or '-'}")  # fmt: skip
+    console.print(r.text or r.error or "")
+    if not r.ok:
+        raise typer.Exit(1)
+
+
+@runs_app.command("list")
+def runs_list(agent: str | None = None, limit: int = 20, app_: AppOpt = None, dsn: DsnOpt = None) -> None:
+    async def go() -> list[Any]:
+        async with _manager(dsn, app_) as am:
+            return await am.runs.list(agent=agent, limit=limit)
+
+    _table("runs", ["id", "agent", "version", "status", "tokens in/out", "tool calls", "sub-agents", "ms", "started"],
+           [[r.id, r.agent, r.version, r.status, f"{r.input_tokens}/{r.output_tokens}", r.tool_calls, r.subagent_runs,
+             r.duration_ms, r.started_at] for r in _run(go)])  # fmt: skip
+
+
+async def _run_id(am: AgentManager, run_id: str) -> Any:
+    import uuid as _uuid
+
+    if run_id == "latest":
+        runs = await am.runs.list(limit=1)
+        if not runs:
+            raise typer.BadParameter("no runs yet")
+        return runs[0].id
+    return _uuid.UUID(run_id)
+
+
+@runs_app.command("show")
+def runs_show(
+    run_id: Annotated[str, typer.Argument(help="run id or 'latest'")], app_: AppOpt = None, dsn: DsnOpt = None
+) -> None:
+    async def go() -> Any:
+        async with _manager(dsn, app_) as am:
+            return await am.runs.get(await _run_id(am, run_id))
+
+    r = _run(go)
+    _table(f"run {r.id}", ["field", "value"], [
+        ["agent", f"{r.agent} v{r.version}"], ["status", r.status], ["input", r.input[:200]],
+        ["output", (r.output_text or "")[:400]], ["error", r.error],
+        ["tokens in/out", f"{r.input_tokens}/{r.output_tokens}"],
+        ["tool calls", r.tool_calls], ["sub-agent runs", r.subagent_runs], ["duration ms", r.duration_ms],
+        ["MCP tools", "; ".join(f"{k}: {', '.join(v['tools'])}" for k, v in r.resolved_spec.get("mcp", {}).items())],
+        ["credentials", ", ".join(f"{k} ({v})" for k, v in r.resolved_spec.get("credentials", {}).items())],
+    ])  # fmt: skip
+
+
+@runs_app.command("events")
+def runs_events(
+    run_id: Annotated[str, typer.Argument(help="run id or 'latest'")],
+    all_: Annotated[bool, typer.Option("--all")] = False,
+    app_: AppOpt = None,
+    dsn: DsnOpt = None,
+) -> None:
+    """Key events of a run (tool calls, sub-agents, errors); --all for everything stored."""
+
+    key = ["subagent.started", "subagent.completed", "subagent.failed", "tool.execution_start", "session.error",
+           "cam.mcp_scope_denied", "mcp.tool_unavailable", "cam.output_repair", "assistant.usage"]  # fmt: skip
+
+    async def go() -> list[dict[str, Any]]:
+        async with _manager(dsn, app_) as am:
+            return await am.runs.events(await _run_id(am, run_id), types=None if all_ else key)
+
+    def summary(e: dict[str, Any]) -> str:
+        d = e["data"]
+        if e["type"] == "tool.execution_start":
+            return f"{d.get('tool_name')} {json.dumps(d.get('arguments'))[:80]}"
+        if e["type"] == "assistant.usage":
+            return f"{d.get('model')} in={d.get('input_tokens')} out={d.get('output_tokens')}"
+        return json.dumps(d)[:100]
+
+    _table(f"run {run_id} events", ["#", "type", "agent", "detail"],
+           [[e["seq"], e["type"], e["agent"], summary(e)] for e in _run(go)])  # fmt: skip
 
 
 def main() -> None:

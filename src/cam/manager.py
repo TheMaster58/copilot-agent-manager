@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import TracebackType
+from typing import Any
+
+from pydantic import BaseModel
 
 from cam.crypto.keys import KeyProvider, LocalKeyring
 from cam.crypto.vault import CredentialVault
@@ -15,6 +19,10 @@ from cam.mcp.auth import McpAuthService
 from cam.mcp.discovery import Lister, McpDiscoveryService
 from cam.mcp.scoping import AppToolView, ToolScope
 from cam.registry.tools import ToolRegistry, default_registry
+from cam.runtime.events import CamEvent, EventBus
+from cam.runtime.render import SkillMaterializer
+from cam.runtime.runner import AgentResult, AgentRunner
+from cam.sdk.client import ClientManager
 from cam.services.admin import AdminFacade
 from cam.services.agents import AgentService
 from cam.services.applications import ApplicationService
@@ -22,6 +30,7 @@ from cam.services.grants import GrantService, ServerGrantInfo
 from cam.services.mcp import McpService
 from cam.services.prompts import PromptService
 from cam.services.roles import RoleService
+from cam.services.runs import RunService
 from cam.services.skills import SkillService
 from cam.services.tools import ToolService
 from cam.settings import CamSettings
@@ -73,6 +82,7 @@ class AgentManager:
         actor: str | None = None,
         key_provider: KeyProvider | None = None,
         mcp_lister: Lister | None = None,
+        copilot_client_factory: Any = None,
     ) -> None:
         app = application or settings.application
         if not app:
@@ -107,6 +117,14 @@ class AgentManager:
         self._auth = McpAuthService(self._admin_db, self.vault)
         self._discovery = McpDiscoveryService(self._admin_db, self._auth, lister=mcp_lister)
         self.mcp = McpReadFacade(self)
+        self.runs = RunService(self.db, app)
+        self.events = EventBus()
+        self.clients = ClientManager(settings, factory=copilot_client_factory)
+        self._runner = AgentRunner(
+            self.db, app, registry=self.registry, clients=self.clients, auth=self._auth,
+            skills=SkillMaterializer(self.db, settings.cache_dir), bus=self.events,
+            default_timeout_s=settings.run_timeout_s,
+        )  # fmt: skip
         self._application: ApplicationInfo | None = None
 
     @classmethod
@@ -168,7 +186,48 @@ class AgentManager:
         if self.registry.keys():
             await self.tools.sync_registry(self.registry)
 
+    async def run_agent(
+        self,
+        ref: str,
+        input: str,
+        *,
+        vars: dict[str, Any] | None = None,
+        tenant_id: str | None = None,
+        entry_agent: str | None = None,
+        output: type[BaseModel] | None = None,
+        timeout_s: float | None = None,
+        working_directory: str | None = None,
+        raise_on_failure: bool = False,
+    ) -> AgentResult:
+        """Run an agent (and its sub-agents) in one Copilot SDK session and record the run."""
+        return await self._runner.run(
+            ref, input, vars=vars, tenant_id=tenant_id, actor=self.actor, entry_agent=entry_agent, output=output,
+            timeout_s=timeout_s, working_directory=working_directory, raise_on_failure=raise_on_failure,
+        )  # fmt: skip
+
+    async def stream_agent(self, ref: str, input: str, **kwargs: Any) -> AsyncIterator[CamEvent]:
+        """Run an agent and yield its events as they happen. The last event is ``cam.run_finished``."""
+        queue: asyncio.Queue[CamEvent | None] = asyncio.Queue()
+        unsubscribe = self.events.subscribe(queue.put_nowait)
+        task = asyncio.create_task(self.run_agent(ref, input, **kwargs))
+        task.add_done_callback(lambda _: queue.put_nowait(None))
+        run_id = None
+        try:
+            while (ev := await queue.get()) is not None:
+                if run_id is None:
+                    run_id = ev.agent_run_id
+                if ev.agent_run_id == run_id:
+                    yield ev
+            result = await task
+            from datetime import UTC, datetime
+
+            yield CamEvent(result.run_id, -1, "cam.run_finished", result.agent, None, None,
+                           {"status": result.status, "error": result.error}, datetime.now(UTC))  # fmt: skip
+        finally:
+            unsubscribe()
+
     async def close(self) -> None:
+        await self.clients.stop()
         await self.db.dispose()
         if self._admin_db is not self.db:
             await self._admin_db.dispose()

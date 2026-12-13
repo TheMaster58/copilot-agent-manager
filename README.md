@@ -6,8 +6,8 @@ Agents, prompts, tools, skills and (soon) MCP servers are stored and versioned i
 Postgres, so the projects that use them can publish, label and roll back agents
 without redeploying code.
 
-> Status: **Phase 2 – MCP servers and encrypted credentials**. Running agents arrives in
-> Phase 3. See the [roadmap](#roadmap).
+> Status: **Phase 3 – runtime**: agents and their sub-agents run through the Copilot SDK.
+> Pipelines arrive in Phase 4. See the [roadmap](#roadmap).
 
 ## What Phase 1 gives you
 
@@ -19,6 +19,35 @@ without redeploying code.
 - **`cam apply`**: keep definitions in YAML in Git and apply them; unchanged items are left alone.
 - **Postgres schema** in its own `agent_manager` schema, managed by Alembic migrations that do not
   clash with your own.
+
+## What Phase 3 adds
+
+- **`am.run_agent(...)`** resolves an agent version, renders its prompts, decrypts MCP credentials,
+  writes skills to a local cache and runs everything in **one Copilot SDK session**: the agent is the
+  main agent and its sub-agents become the SDK's custom agents, which the SDK delegates to on its own.
+- **Least privilege in the session**: the client runs in `empty` mode, every tool is listed by name,
+  each sub-agent gets an explicit tool list, child-only tools are hidden from the main agent, and a
+  pre-tool hook refuses any MCP call outside the calling agent's allowed tools.
+- **Typed output**: pass a Pydantic model (or publish an `output_schema`); invalid JSON gets one repair turn.
+- **Run records**: `agent_runs` and `run_events` store the resolved agent tree, tokens, tool calls,
+  sub-agent activity and errors. Secrets are scrubbed from tool output, events and records.
+- `cam agents run`, `cam runs list | show | events`, and `am.stream_agent(...)` for live events.
+- `cam.testing.FakeCopilotClient` to test your agents without a model.
+
+```python
+from pydantic import BaseModel
+import cam
+
+class Plan(BaseModel):
+    cases: list[str]
+
+async with cam.AgentManager.from_settings(application="qa-pipeline") as am:   # COPILOT_GITHUB_TOKEN in env
+    result = await am.run_agent("test-planner", "Plan tests for PROJ-1", output=Plan, vars={"product": "checkout"})
+    print(result.status, result.data, result.subagents_used, result.tool_calls)
+```
+
+The token is a fine-grained personal access token owned by your personal account with the account
+permission **Copilot Requests: Read**. Each run uses premium requests from your Copilot plan.
 
 ## What Phase 2 adds
 
@@ -118,9 +147,9 @@ ruff check . && mypy src
 | Phase | Scope | Status |
 | --- | --- | --- |
 | 1 | Registry: applications, prompts, skills, tools, agents, labels, `cam apply` | ✅ v0.1.0 |
-| 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | ✅ this release |
-| 3 | Runtime: run agents and sub-agents through the Copilot SDK | next |
-| 4 | Pipelines | |
+| 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | ✅ v0.2.0 |
+| 3 | Runtime: run agents and sub-agents through the Copilot SDK | ✅ this release |
+| 4 | Pipelines | next |
 | 5 | Durability: workers, resume, approvals | |
 | 6 | Hardening: telemetry, KMS, load tests | |
 

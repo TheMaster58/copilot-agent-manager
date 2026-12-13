@@ -23,6 +23,17 @@ class CamSettings(BaseSettings):
         default=None, description="Local keyring 'v2:<base64>,v1:<base64>', newest first"
     )
     secret_cache_ttl: float = 300.0
+    copilot_token: SecretStr | None = Field(
+        default=None,
+        description="Fine-grained PAT with Copilot Requests permission; falls back to $COPILOT_GITHUB_TOKEN",
+    )
+    sdk_home: str | None = Field(
+        default=None, description="Copilot runtime storage (default ~/.cache/cam/copilot)"
+    )
+    sdk_runtime: str = Field(default="inprocess", description="'inprocess' or 'tcp://host:port'")
+    cache_dir: str | None = Field(default=None, description="Materialised skills (default ~/.cache/cam)")
+    max_sessions: int = Field(default=32, ge=1)
+    run_timeout_s: float = Field(default=300.0, gt=0)
     pool_size: int = 5
     echo_sql: bool = False
 
