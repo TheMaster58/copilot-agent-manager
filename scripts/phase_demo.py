@@ -675,10 +675,24 @@ async def phase3(dsn: str, r: Report) -> None:
             live.ok and isinstance(live.data, Plan),
             live.error or "",
         )
-        r.check(
-            "the agent called the MCP issue tool",
-            any(str(t).startswith("issues-") or t == "get_issue" for t in tools_used),
-        )
+        mcp_calls = [
+            by_call.get(e["tool_call_id"], {}).get("data", {}).get("success")
+            for e in events
+            if e["type"] == "tool.execution_start" and str(e["data"].get("tool_name")).startswith("issues-")
+        ]
+        r.check("the agent called the MCP issue tool", bool(mcp_calls))
+        r.check("cam approved the MCP call and it returned data", any(ok is True for ok in mcp_calls))
+        task_calls = [
+            by_call.get(e["tool_call_id"], {}).get("data", {})
+            for e in events
+            if e["type"] == "tool.execution_start" and e["data"].get("tool_name") == "task"
+        ]
+        if task_calls:
+            r.check(
+                "the delegation to code-reader completed",
+                any(d.get("success") is True for d in task_calls),
+                next((json.dumps(d.get("error"))[:140] for d in task_calls if d.get("error")), ""),
+            )
         if not live.subagents_used:
             r.p("Note: the model chose not to delegate to `code-reader` this time; that choice is the SDK's.")
 

@@ -88,10 +88,22 @@ def test_strict_schema_for_structured_output() -> None:
 def test_sdk_event_keys_are_stored_in_snake_case() -> None:
     from cam.runtime.events import _snake_keys
 
-    data = {"toolName": "issues-get_issue", "toolCallId": "c1", "inputTokens": 5, "nested": [{"agentName": "x"}]}
+    data = {
+        "toolName": "issues-get_issue",
+        "toolCallId": "c1",
+        "inputTokens": 5,
+        "nested": [{"agentName": "x"}],
+    }
     assert _snake_keys(data) == {
         "tool_name": "issues-get_issue",
         "tool_call_id": "c1",
         "input_tokens": 5,
         "nested": [{"agent_name": "x"}],
     }
+
+
+def test_mcp_permission_names_are_not_double_prefixed() -> None:
+    from cam.sdk.builder import mcp_tool_name
+
+    assert mcp_tool_name("issues", "get_issue") == "issues-get_issue"
+    assert mcp_tool_name("issues", "issues-get_issue") == "issues-get_issue"

@@ -131,6 +131,12 @@ def _policy_allows(policy: dict[str, Any], name: str) -> bool:
     return True
 
 
+def mcp_tool_name(server: str, tool: str) -> str:
+    """The session-wide name of an MCP tool. The CLI sends either the bare MCP tool name or one already prefixed."""
+    prefix = f"{server}-"
+    return tool if tool.startswith(prefix) else prefix + tool
+
+
 class PolicyPermissionHandler:
     """Approves a permission request only for a tool the calling agent was given."""
 
@@ -159,7 +165,7 @@ class PolicyPermissionHandler:
         union = set().union(*self._allowed.values())
         agent = self._agent_of(invocation)
         if kind == "PermissionRequestMcp":
-            names = [f"{request.server_name}-{request.tool_name}"]
+            names = [mcp_tool_name(request.server_name, request.tool_name)]
         elif kind == "PermissionRequestCustomTool":
             names = [request.tool_name]
         else:
@@ -261,8 +267,10 @@ class SessionConfigBuilder:
                     "prompt": prompts[a.name],
                     "tools": sorted(allowed[a.name]),  # never None: None would grant every session tool
                     "infer": c.infer,
-                    "model": a.model,
                 }
+                # "auto" is a session-level router choice; sub-agents inherit the session model instead.
+                if a.model and a.model != "auto":
+                    d["model"] = a.model
                 if a.reasoning_effort:
                     d["reasoning_effort"] = a.reasoning_effort
                 if a.skills:
