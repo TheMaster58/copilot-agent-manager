@@ -6,6 +6,7 @@ Only this module and the key provider ever see plaintext. Read APIs return
 
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from dataclasses import dataclass
@@ -91,6 +92,7 @@ class CredentialVault:
         self._http = http
         self._cache_ttl = cache_ttl_s
         self._cache: dict[uuid.UUID, tuple[float, int, SecretBundle]] = {}
+        self._refresh_locks: dict[uuid.UUID, asyncio.Lock] = {}
 
     @property
     def keys(self) -> KeyProvider:
@@ -240,27 +242,46 @@ class CredentialVault:
             return [_info(r) for r in await s.scalars(q)]
 
     async def open(self, credential_id: uuid.UUID) -> SecretBundle:
-        """Decrypt a credential for use, refreshing an OAuth access token when it is about to expire."""
+        """Decrypt a credential for use, refreshing an OAuth access token when it is about to expire.
+
+        Under load: the read transaction ends before any refresh (a refresh never waits for a second
+        pooled connection while holding one), concurrent callers in this process share one refresh,
+        and the row lock in ``_refresh`` makes other processes wait for it instead of refreshing again.
+        """
         hit = self._cache.get(credential_id)
         if hit is not None and hit[0] > time.monotonic():
             return hit[2]
+        row, secret = await self._read(credential_id)
+        if row.kind in OAUTH_KINDS and _needs_refresh(row, secret):
+            lock = self._refresh_locks.setdefault(credential_id, asyncio.Lock())
+            async with lock:
+                hit = self._cache.get(credential_id)
+                if hit is not None and hit[0] > time.monotonic():
+                    return hit[2]  # another caller in this process refreshed while we waited
+                await self._refresh(credential_id)
+                row, secret = await self._read(credential_id)
+                return self._remember(row, secret)
+        return self._remember(row, secret)
+
+    async def _read(self, credential_id: uuid.UUID) -> tuple[m.Credential, dict[str, Any]]:
         async with self._db.transaction() as s:
-            row = await s.get(m.Credential, credential_id)
+            row = await s.get(m.Credential, credential_id, populate_existing=True)
             if row is None:
                 raise NotFoundError("credential", str(credential_id))
             if row.revoked_at is not None:
                 raise CredentialError(f"credential {row.name!r} was revoked")
             secret = await open_sealed(self.keys, _sealed(row), aad(row.id, row.version, row.kind))
-            if row.kind in OAUTH_KINDS and _needs_refresh(row, secret):
-                secret = await self._refresh(credential_id)
-                row = await s.get_one(m.Credential, credential_id, populate_existing=True)
-            bundle = SecretBundle(row.name, row.kind, secret, row.public_meta)
-            ttl = self._cache_ttl
-            if row.expires_at is not None:
-                ttl = min(ttl, (row.expires_at - datetime.now(UTC) - REFRESH_MARGIN).total_seconds())
-            if ttl > 0:
-                self._cache[credential_id] = (time.monotonic() + ttl, row.version, bundle)
-            return bundle
+            s.expunge(row)
+            return row, secret
+
+    def _remember(self, row: m.Credential, secret: dict[str, Any]) -> SecretBundle:
+        bundle = SecretBundle(row.name, row.kind, secret, row.public_meta)
+        ttl = self._cache_ttl
+        if row.expires_at is not None:
+            ttl = min(ttl, (row.expires_at - datetime.now(UTC) - REFRESH_MARGIN).total_seconds())
+        if ttl > 0:
+            self._cache[row.id] = (time.monotonic() + ttl, row.version, bundle)
+        return bundle
 
     # -- internals ------------------------------------------------------------
     async def _row(self, s: AsyncSession, name: str, *, lock: bool = False) -> m.Credential:

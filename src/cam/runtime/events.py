@@ -149,13 +149,14 @@ class EventRecorder:
         scrub: tuple[str, ...] = (),
         flush_every: int = 200,
         flush_interval_s: float = 0.25,
+        start_seq: int = 0,
     ) -> None:
         self._db = db
         self.run_id = run_id
         self._root = root_name
         self._bus = bus
         self._scrub = scrub
-        self._seq = 0
+        self._seq = start_seq  # a resumed session appends after the events already stored
         self._buffer: list[dict[str, Any]] = []
         self._flush_every = flush_every
         self._interval = flush_interval_s

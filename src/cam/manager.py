@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -21,6 +22,7 @@ from cam.mcp.discovery import Lister, McpDiscoveryService
 from cam.mcp.scoping import AppToolView, ToolScope
 from cam.pipeline.engine import PipelineEngine, PipelineResult
 from cam.pipeline.runs import PipelineRunInfo, PipelineRunService
+from cam.pipeline.worker import Worker
 from cam.registry.tools import ToolRegistry, default_registry
 from cam.registry.transforms import TransformRegistry, default_transforms
 from cam.runtime.events import CamEvent, EventBus
@@ -112,9 +114,40 @@ class PipelineFacade:
     async def label_history(self, name: str) -> builtins.list[LabelMove]:
         return await self._service.label_history(name)
 
+    async def start(self, ref: str, input: Any, *, tenant_id: str | None = None,
+                    correlation_id: str | None = None) -> uuid.UUID:  # fmt: skip
+        """Queue a run for a worker (``cam worker``) and return its id at once."""
+        return await self._engine.start(
+            ref, input, tenant_id=tenant_id, correlation_id=correlation_id, actor=self._am.actor
+        )
+
+    async def execute(self, run_id: uuid.UUID) -> PipelineResult:
+        """Execute a queued, approved or abandoned run here, until it finishes or waits again."""
+        return await self._engine.execute(run_id, actor=self._am.actor)
+
+    async def approve(self, run_id: uuid.UUID, step: str, *, approved: bool = True, note: str | None = None,
+                      by: str | None = None) -> str:  # fmt: skip
+        """Decide a waiting approval step (as ``by``, default the manager's actor) and queue the run again."""
+        who = by or self._am.actor
+        if not who:
+            raise CamError("approve needs an actor: pass by= or create the manager with actor=")
+        return await self._engine.approve(run_id, step, by=who, approved=approved, note=note)
+
+    async def cancel(self, run_id: uuid.UUID, *, by: str | None = None) -> str:
+        return await self._engine.cancel(run_id, by=by or self._am.actor or "unknown")
+
+    async def result(self, run_id: uuid.UUID) -> PipelineResult:
+        return await self._engine.result(run_id)
+
+    def worker(self, *, concurrency: int = 4, poll_s: float = 1.0, grace_s: float = 10.0,
+               listen: bool = True) -> Worker:  # fmt: skip
+        """A worker that executes this application's queued runs; ``await worker.run(stop=event)``."""
+        return Worker(self._engine, concurrency=concurrency, poll_s=poll_s, grace_s=grace_s,
+                      listen_dsn=self._am.settings.dsn if listen else None)  # fmt: skip
+
     async def run(self, ref: str, input: Any, *, tenant_id: str | None = None, correlation_id: str | None = None,
                   raise_on_failure: bool = False) -> PipelineResult:  # fmt: skip
-        """Run a published pipeline to the end and return its result. Every step is recorded."""
+        """Run a pipeline here until it finishes, or until it waits for an approval (status ``waiting``)."""
         return await self._engine.run(
             ref, input, tenant_id=tenant_id, correlation_id=correlation_id, actor=self._am.actor,
             raise_on_failure=raise_on_failure,
@@ -191,7 +224,8 @@ class AgentManager:
             self,
             PipelineService(self.db, app),
             PipelineEngine(self.db, app, pipelines=PipelineService(self.db, app), runner=self._runner,
-                           transforms=self.transforms),
+                           transforms=self.transforms, lease_s=self.settings.lease_s,
+                           approval_poll_s=self.settings.approval_poll_s),
             PipelineRunService(self.db, app),
         )  # fmt: skip
         self._application: ApplicationInfo | None = None

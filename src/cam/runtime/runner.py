@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -13,6 +14,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
+from sqlalchemy import func, select
 
 from cam.db import models as m
 from cam.db.engine import Database
@@ -127,7 +129,66 @@ class AgentRunner:
             vars=dict(vars or {}), tenant_id=tenant_id, actor=actor, entry_agent=entry_agent,
             working_directory=working_directory,
         )  # fmt: skip
-        prompts = render_all(root, ctx.vars, {"id": str(run_id), "tenant": tenant_id, "input": input})
+        schema = output.model_json_schema() if output is not None else output_schema or root.output_schema
+        result = await self._drive(
+            root, ctx, prompt=input, output=output, schema=schema, timeout_s=timeout_s,
+            new_row={"step_run_id": step_run_id, "step_item": step_item},
+        )  # fmt: skip
+        if raise_on_failure and not result.ok:
+            raise AgentRunError(f"agent run {run_id} failed: {result.error}", result)
+        return result
+
+    async def resume(
+        self,
+        agent_run_id: uuid.UUID,
+        *,
+        output_schema: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> AgentResult:
+        """Reopen the SDK session of an interrupted run (status ``running``) and ask it to finish.
+
+        Tools, hooks and the permission handler are rebuilt, since the SDK does not persist handlers,
+        and MCP credentials are decrypted again, so a rotated secret is picked up. If the session
+        cannot be reopened (for example, its state lived on another machine), the run is marked
+        failed with an error starting with ``interrupted:`` and the caller should start a new one.
+        """
+        async with self._db.transaction() as s:
+            row = await s.get_one(m.AgentRun, agent_run_id)
+            if row.status != "running":
+                raise CamError(f"agent run {agent_run_id} is {row.status}, not running")
+            av = await s.get_one(m.AgentVersion, row.agent_version_id)
+            agent = await s.get_one(m.Agent, av.agent_id)
+            next_seq = await s.scalar(
+                select(func.coalesce(func.max(m.RunEvent.seq), -1)).where(m.RunEvent.agent_run_id == row.id)
+            )
+            ctx = RunContext(
+                run_id=row.id, application_id=row.application_id, session_id=row.sdk_session_id, input=row.input,
+                vars=dict(row.vars or {}), tenant_id=row.tenant_id, actor=row.actor,
+            )  # fmt: skip
+            ref = f"{agent.name}:{av.version}"
+        root = await self._resolver.resolve(ref)
+        return await self._drive(
+            root, ctx, prompt=RESUME_PROMPT, output=None, schema=output_schema or root.output_schema,
+            timeout_s=timeout_s, start_seq=int(next_seq or 0) + 1,
+        )  # fmt: skip
+
+    async def _drive(
+        self,
+        root: ResolvedAgent,
+        ctx: RunContext,
+        *,
+        prompt: str,
+        output: type[BaseModel] | None,
+        schema: dict[str, Any] | None,
+        timeout_s: float | None,
+        new_row: dict[str, Any] | None = None,
+        start_seq: int = 0,
+    ) -> AgentResult:
+        """Open (``new_row``) or reopen a session for ``ctx``, converse, and record the outcome."""
+        resuming = new_row is None
+        prompts = render_all(
+            root, ctx.vars, {"id": str(ctx.run_id), "tenant": ctx.tenant_id, "input": ctx.input}
+        )
 
         # Credentials for every MCP server in the tree (decrypted here, never stored).
         injected: dict[str, Injected] = {}
@@ -135,23 +196,26 @@ class AgentRunner:
             for srv in agent.mcp:
                 if srv.name not in injected:
                     injected[srv.name] = await self._auth.resolve(
-                        srv.server_id, root.application_id, tenant_id
+                        srv.server_id, root.application_id, ctx.tenant_id
                     )
         fingerprints = {k: v.fingerprint for k, v in injected.items() if v.fingerprint}
         skill_dirs = await self._skills.directories([s for a in root.all_agents() for s in a.skills])
 
-        snapshot = root.snapshot() | {"credentials": fingerprints}
-        async with self._db.transaction() as s:
-            s.add(
-                m.AgentRun(
-                    id=run_id, application_id=root.application_id, agent_version_id=root.version_id,
-                    step_run_id=step_run_id, step_item=step_item, sdk_session_id=ctx.session_id, status="running",
-                    tenant_id=tenant_id, actor=actor, input=input, vars=ctx.vars, resolved_spec=snapshot,
-                )
-            )  # fmt: skip
+        if new_row is not None:
+            snapshot = root.snapshot() | {"credentials": fingerprints}
+            async with self._db.transaction() as s:
+                s.add(
+                    m.AgentRun(
+                        id=ctx.run_id, application_id=root.application_id, agent_version_id=root.version_id,
+                        sdk_session_id=ctx.session_id, status="running", tenant_id=ctx.tenant_id, actor=ctx.actor,
+                        input=ctx.input, vars=ctx.vars, resolved_spec=snapshot, **new_row,
+                    )
+                )  # fmt: skip
 
         scrub = tuple(sorted({x for inj in injected.values() for x in inj.scrub}, key=len, reverse=True))
-        recorder = EventRecorder(self._db, run_id, root.name, bus=self._bus, scrub=scrub)
+        recorder = EventRecorder(
+            self._db, ctx.run_id, root.name, bus=self._bus, scrub=scrub, start_seq=start_seq
+        )
         dropped = {
             a.name: {f"{s.name}-{t}": st for s in a.mcp for t, st in s.dropped.items()}
             for a in root.all_agents()
@@ -171,19 +235,27 @@ class AgentRunner:
         text: str | None = None
         data: Any = None
         error: str | None = None
-        schema = output.model_json_schema() if output is not None else output_schema or root.output_schema
         async with self._clients.sessions:
             session = None
             try:
                 client = await self._clients.client()
-                session = await client.create_session(**built.kwargs)
+                if resuming:
+                    recorder.record("cam.session_resume", {"session_id": ctx.session_id})
+                    try:
+                        session = await client.resume_session(ctx.session_id, **_resume_kwargs(built.kwargs))
+                    except Exception as exc:
+                        raise _ResumeFailed(f"interrupted: the session could not be resumed: {exc}") from exc
+                else:
+                    session = await client.create_session(**built.kwargs)
                 session.on(recorder.handle)
                 text, data, error = await self._converse(
-                    session, recorder, input, output, schema, timeout_s or self._timeout
+                    session, recorder, prompt, output, schema, timeout_s or self._timeout
                 )
             except asyncio.CancelledError:
                 error = "cancelled"
                 raise
+            except _ResumeFailed as exc:
+                error = str(exc)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
                 if recorder.totals.errors:
@@ -196,8 +268,6 @@ class AgentRunner:
                         pass
                 await recorder.close()
                 result = await self._finish(root, ctx, recorder, text, data, error, started, dropped)
-        if raise_on_failure and not result.ok:
-            raise AgentRunError(f"agent run {run_id} failed: {result.error}", result)
         return result
 
     async def _converse(
@@ -286,6 +356,24 @@ class AgentRunner:
             subagents_used=tuple(sorted(t.subagents_used)), duration_ms=duration, session_id=ctx.session_id,
             dropped_tools={k: v for k, v in dropped.items() if v},
         )  # fmt: skip
+
+
+RESUME_PROMPT = (
+    "Your work was interrupted. Continue from where you stopped. "
+    "If you had already finished, give your final answer again."
+)
+
+
+class _ResumeFailed(Exception):
+    pass
+
+
+def _resume_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
+    """create_session options that resume_session also takes (everything but the session id)."""
+    from copilot import CopilotClient
+
+    accepted = set(inspect.signature(CopilotClient.resume_session).parameters) - {"self", "session_id"}
+    return {k: v for k, v in kwargs.items() if k in accepted}
 
 
 def _schema_rejected(exc: Exception) -> bool:
