@@ -20,6 +20,7 @@ from cam.db.engine import Database
 from cam.errors import NotAuthorizedError, NotFoundError
 from cam.mcp.auth import AuthBindingInfo, McpAuthService
 from cam.mcp.discovery import DiscoveryReport, McpDiscoveryService
+from cam.sdk.copilot_auth import CopilotAuthService, CopilotBindingInfo
 from cam.services._common import application_id
 from cam.services.grants import GrantService, Mode, ServerGrantInfo
 from cam.services.mcp import McpServerInfo, McpService
@@ -48,6 +49,7 @@ class AdminFacade:
         self._vault = vault
         self._auth = auth
         self._discovery = discovery
+        self._copilot = CopilotAuthService(db, vault)
 
     # -- helpers -------------------------------------------------------------------
     async def _principal(self) -> Principal:
@@ -290,6 +292,34 @@ class AdminFacade:
         if server is not None:
             server_id = (await self._mcp.get(server)).id
         return await self._auth.list(server_id)
+
+    # -- Copilot tokens --------------------------------------------------------------
+    async def bind_copilot_token(
+        self, application: str, credential: str, *, tenant_id: str | None = None
+    ) -> CopilotBindingInfo:
+        """Use ``credential`` (a 'bearer' token) as the Copilot token of ``application`` (or one tenant of it).
+
+        Platform admins may bind any credential; application owners only one their application owns.
+        """
+        p, app_id = await self._require_app(application, "bind its Copilot token")
+        if not p.platform_admin:
+            info = await self._vault.info(credential)
+            if info.owner_application_id != app_id:
+                raise NotAuthorizedError(
+                    "application owners can only bind credentials their application owns"
+                )
+        return await self._copilot.bind(app_id, credential, tenant_id=tenant_id, actor=self.actor)
+
+    async def unbind_copilot_token(self, application: str, *, tenant_id: str | None = None) -> bool:
+        _, app_id = await self._require_app(application, "remove its Copilot token")
+        return await self._copilot.unbind(app_id, tenant_id)
+
+    async def copilot_tokens(self, application: str | None = None) -> list[CopilotBindingInfo]:
+        if application is None:
+            await self._require_admin("list Copilot token bindings")
+            return await self._copilot.list()
+        _, app_id = await self._require_app(application, "list its Copilot tokens")
+        return await self._copilot.list(app_id)
 
     async def _require_credential(self, name: str, what: str) -> None:
         p = await self._principal()

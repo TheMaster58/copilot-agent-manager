@@ -412,6 +412,16 @@ class McpServerAuth(Base):
     created_at: Mapped[datetime] = _now()
 
 
+class CopilotAuth(Base):
+    __tablename__ = "copilot_auth"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    application_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"))
+    tenant_id: Mapped[str | None] = mapped_column(Text)
+    credential_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("credentials.id"))
+    created_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+
+
 class CredentialEvent(Base):
     __tablename__ = "credential_events"
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)

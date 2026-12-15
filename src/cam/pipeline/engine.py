@@ -31,6 +31,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cam import observability as obs
 from cam.db import models as m
 from cam.db.engine import Database
 from cam.errors import CamError, NotAuthorizedError, NotFoundError, ValidationFailedError
@@ -165,6 +166,8 @@ class _Run:
         self.next_attempt: dict[str, int] = {}
         self.stop_reason: str | None = None  # cancel | lease_lost | shutdown | failure
         self.stopped = asyncio.Event()
+        self.pipeline = ""
+        self.version = 0
 
     def stop(self, reason: str) -> None:
         if self.stop_reason is None:
@@ -345,6 +348,8 @@ class PipelineEngine:
                 steps = [_step(st) for st in pv.steps]
                 max_conc, output_expr = pv.max_concurrency, pv.output_expr
                 run = _Run(run_id, row.input, row.tenant_id, owner)
+                run.pipeline = (await s.get_one(m.Pipeline, pv.pipeline_id)).name
+                run.version = pv.version
                 actor = actor or row.requested_by
                 if row.claims > self.max_claims:
                     await self._close(
@@ -364,25 +369,36 @@ class PipelineEngine:
         if stop_now:
             return await self.result(run_id)
 
-        keeper = asyncio.create_task(self._keep_lease(run), name=f"cam-lease-{run_id}")
-        try:
-            outcome, failed = await self._schedule(run, steps, max_conc, actor)
-        except asyncio.CancelledError:
-            run.stop("shutdown")
-            await asyncio.shield(self._release(run_id, owner))
-            raise
-        except Exception as exc:  # a bug in cam itself: fail the run instead of leaving it to be reclaimed
-            log.exception("pipeline run %s crashed", run_id)
-            outcome, failed = "crashed", f"{type(exc).__name__}: {exc}"
-        finally:
-            keeper.cancel()
-            await asyncio.gather(keeper, return_exceptions=True)
+        attrs = {"cam.application": self._app, "cam.pipeline": run.pipeline, "cam.pipeline.version": run.version,
+                 "cam.pipeline_run_id": str(run_id), "cam.tenant": run.tenant_id, "cam.executor": owner}  # fmt: skip
+        with obs.span("cam.pipeline_run", **attrs) as sp:
+            keeper = asyncio.create_task(self._keep_lease(run), name=f"cam-lease-{run_id}")
+            try:
+                outcome, failed = await self._schedule(run, steps, max_conc, actor)
+            except asyncio.CancelledError:
+                run.stop("shutdown")
+                obs.finish(sp, ok=False, error="interrupted", **{"cam.status": "interrupted"})
+                await asyncio.shield(self._release(run_id, owner))
+                raise
+            except (
+                Exception
+            ) as exc:  # a bug in cam itself: fail the run instead of leaving it to be reclaimed
+                log.exception("pipeline run %s crashed", run_id)
+                outcome, failed = "crashed", f"{type(exc).__name__}: {exc}"
+            finally:
+                keeper.cancel()
+                await asyncio.gather(keeper, return_exceptions=True)
 
-        if run.stop_reason == "lease_lost":
-            raise LeaseLostError(f"pipeline run {run_id}: another executor took over")
-        if outcome != "waiting":
-            await asyncio.shield(self._end(run, steps, outcome, failed, output_expr))
-        return await self.result(run_id)
+            if run.stop_reason == "lease_lost":
+                obs.finish(sp, ok=False, error="lease lost", **{"cam.status": "lease_lost"})
+                raise LeaseLostError(f"pipeline run {run_id}: another executor took over")
+            if outcome != "waiting":
+                await asyncio.shield(self._end(run, steps, outcome, failed, output_expr))
+            result = await self.result(run_id)
+            obs.finish(sp, ok=result.status in ("succeeded", "waiting"), error=result.error,
+                       **{"cam.status": result.status})  # fmt: skip
+            obs.METRICS.add("cam_pipeline_runs_total", pipeline=run.pipeline, status=result.status)
+            return result
 
     async def _end(
         self, run: _Run, steps: list[_Step], outcome: str, failed: str | None, output_expr: str | None
@@ -518,13 +534,23 @@ class PipelineEngine:
 
         async def guarded(st: _Step) -> None:
             async with sem:
-                try:
-                    await self._step(run, st, actor)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # a bug in cam itself; fail the step rather than the scheduler
-                    log.exception("step %s crashed", st.key)
-                    run.status[st.key], run.errors[st.key] = "failed", f"{type(exc).__name__}: {exc}"
+                with obs.span("cam.step_run", **{"cam.pipeline": run.pipeline, "cam.step": st.key,
+                                                 "cam.step.type": st.type, "cam.agent": st.agent}) as sp:  # fmt: skip
+                    try:
+                        await self._step(run, st, actor)
+                    except asyncio.CancelledError:
+                        obs.finish(sp, ok=False, error="cancelled", **{"cam.status": "cancelled"})
+                        raise
+                    except Exception as exc:  # a bug in cam itself; fail the step rather than the scheduler
+                        log.exception("step %s crashed", st.key)
+                        run.status[st.key], run.errors[st.key] = "failed", f"{type(exc).__name__}: {exc}"
+                    status = run.status[st.key]
+                    obs.finish(
+                        sp, ok=status != "failed", error=run.errors.get(st.key), **{"cam.status": status}
+                    )
+                    obs.METRICS.add(
+                        "cam_pipeline_steps_total", pipeline=run.pipeline, step=st.key, status=status
+                    )
 
         try:
             while True:

@@ -1317,8 +1317,244 @@ async def _status_in(am: AgentManager, run_id: Any, statuses: tuple[str, ...]) -
     return res if res.status in statuses else None
 
 
+# -- Phase 6 ----------------------------------------------------------------------------------
+def _span_tree(spans: list[Any]) -> list[list[Any]]:
+    by_id = {sp.context.span_id: sp for sp in spans}
+    kids: dict[Any, list[Any]] = {}
+    roots = []
+    for sp in sorted(spans, key=lambda x: x.start_time):
+        pid = sp.parent.span_id if sp.parent else None
+        if pid in by_id:
+            kids.setdefault(pid, []).append(sp)
+        else:
+            roots.append(sp)
+    rows: list[list[Any]] = []
+
+    def walk(sp: Any, depth: int) -> None:
+        a = dict(sp.attributes or {})
+        label = a.get("cam.step") or a.get("cam.tool") or a.get("cam.agent") or a.get("cam.pipeline") or ""
+        ms = (sp.end_time - sp.start_time) / 1e6
+        rows.append([("· " * depth) + sp.name, label, sp.status.status_code.name, f"{ms:.0f}"])
+        for k in kids.get(sp.context.span_id, []):
+            walk(k, depth + 1)
+
+    for r_ in roots:
+        walk(r_, 0)
+    return rows
+
+
+async def phase6(dsn: str, r: Report) -> None:
+    import json
+
+    sys.path.insert(0, str(ROOT))
+    from opentelemetry import metrics, trace
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from cam import LocalKeyring, generate_key
+    from cam.manager import open_admin
+    from cam.services.maintenance import MaintenanceService
+    from cam.services.roles import RoleService
+    from cam.specs import CredentialSpec
+    from tests.load_harness import run_load
+
+    exporter, reader = InMemorySpanExporter(), InMemoryMetricReader()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+
+    await migrate.upgrade(dsn)
+    admin_actor = "platform-admin@demo"
+    keys = LocalKeyring.from_string(f"v1:{generate_key()}")
+    from cam.db.engine import Database
+
+    db = Database(dsn)
+    await RoleService(db).grant(admin_actor, "platform_admin", None, actor="demo")
+
+    r.h("1. Load: 32 concurrent sessions in one process, keys rotated under traffic (scripted model)")
+    r.p("96 agent sessions, 32 at a time, across 4 tenants. Every session decrypts its tenant's Copilot token "
+        "(secret cache off) while a loop re-wraps every credential under a new key. Then one pipeline step "
+        "fans out to 32 parallel sessions. The scripted model thinks for 0.3 s per answer.")  # fmt: skip
+    async with AgentManager(CamSettings(dsn=dsn, max_sessions=32), application="load-demo", registry=ToolRegistry(),
+                            actor=admin_actor, key_provider=keys, create_application=True) as am:  # fmt: skip
+        old_kek = am.vault.keys.current_kek_id
+        rep = await run_load(am, concurrency=32, waves=3, think_s=0.3)
+    r.table(
+        ["sessions", "succeeded", "max at once", "wall time", "p50", "p95", "rekey passes", "credentials moved",
+         "fan-out at once"],
+        [[rep.sessions, rep.succeeded, rep.max_concurrent, f"{rep.wall_s:.2f} s", f"{rep.pct(0.5):.0f} ms",
+          f"{rep.pct(0.95):.0f} ms", rep.rekeys, rep.rekeyed_credentials, rep.fan_out_max_concurrent]],
+    )  # fmt: skip
+    r.check("all 96 sessions succeeded while keys rotated", rep.succeeded == 96 and not rep.failed,
+            "; ".join(rep.failed[:3]))  # fmt: skip
+    r.check(
+        "32 sessions ran at once in one process",
+        rep.max_concurrent == 32 and rep.fan_out_max_concurrent == 32,
+    )
+    r.check("each tenant used its own token", len(rep.tokens_seen) == 4)
+    r.check("every credential ended on the new key", rep.final_kek != old_kek and rep.rekeyed_credentials >= 4,
+            f"{old_kek} -> {rep.final_kek}")  # fmt: skip
+    r.check("cam's overhead is small (3 waves x 0.3 s model time)", rep.wall_s < 8, f"{rep.wall_s:.2f} s")
+
+    r.h("2. Key rotation drills against KMS providers")
+    from cam.crypto.kms import AwsKmsKeys, VaultTransitKeys
+    from tests.test_hardening import FP_KEY, _drill
+
+    drills: list[list[Any]] = []
+    try:
+        import boto3
+        from moto import mock_aws
+
+        with mock_aws():
+            kms = boto3.client("kms", region_name="eu-west-1")
+            old = kms.create_key()["KeyMetadata"]["Arn"]
+            new = kms.create_key()["KeyMetadata"]["Arn"]
+            await _drill(db, AwsKmsKeys([old], fingerprint_key=FP_KEY, client=kms),
+                         AwsKmsKeys([new, old], fingerprint_key=FP_KEY, client=kms))  # fmt: skip
+        drills.append(["AWS KMS", "moto (AWS API emulator)", "new key id, rekey", "✅"])
+    except Exception as exc:
+        drills.append(["AWS KMS", "moto", "new key id, rekey", f"❌ {exc}"])
+    if os.environ.get("VAULT_ADDR"):
+        try:
+            import hvac
+
+            client = hvac.Client(url=os.environ["VAULT_ADDR"], token=os.environ.get("VAULT_TOKEN", "root"))
+            if "transit/" not in client.sys.list_mounted_secrets_engines()["data"]:
+                client.sys.enable_secrets_engine("transit")
+            name = "cam-demo"
+            client.secrets.transit.create_key(name=name)
+            before = VaultTransitKeys(name, fingerprint_key=FP_KEY, client=client)
+            await before.refresh()
+            after = VaultTransitKeys(name, fingerprint_key=FP_KEY, client=client)
+
+            async def rotate() -> None:
+                client.secrets.transit.rotate_key(name=name)
+                await after.refresh()
+
+            await _drill(db, before, after, rotate)
+            drills.append(["HashiCorp Vault Transit", "real Vault 1.17 (dev server)", "rotate key version, rekey",
+                           "✅"])  # fmt: skip
+        except Exception as exc:
+            drills.append(["HashiCorp Vault Transit", "real Vault", "rotate, rekey", f"❌ {exc}"])
+    r.table(["provider", "against", "drill", "result"], drills)
+    for row in drills:
+        r.check(f"{row[0]}: store, rotate, rekey, read back", row[3] == "✅", row[3])
+    r.p("Azure Key Vault is covered by the unit tests with a fake client only (no emulator exists).")
+
+    r.h("3. Telemetry: spans and metrics of a pipeline run (scripted model)")
+    import tempfile
+
+    from cam.testing.fakes import FakeCopilotClient
+    from tests.crash_worker import make_script, make_transforms
+    from tests.crash_worker import setup as crash_setup
+
+    marker = Path(tempfile.mkdtemp(prefix="cam-otel-"))
+    async with AgentManager(CamSettings(dsn=dsn), application="otel-demo", registry=ToolRegistry(),
+                            create_application=True, transforms=make_transforms(marker)) as am:  # fmt: skip
+        await crash_setup(am)
+        base = make_script(marker, None)
+
+        async def script(session: Any, prompt: str) -> str:
+            if prompt == "SLOW":
+                sub = session.start_subagent("code-reader")
+                session.emit("tool.execution_start", {"tool_call_id": "t1", "tool_name": "read_repo_file"},
+                             agent_id=sub)  # fmt: skip
+                session.emit("tool.execution_complete", {"tool_call_id": "t1", "success": True}, agent_id=sub)
+                session.finish_subagent(sub, "code-reader")
+            return await base(session, prompt)
+
+        am.clients._factory = lambda: FakeCopilotClient(script)
+        exporter.clear()
+        res = await am.pipelines.run("crashy", {}, tenant_id="acme")
+    spans = [s for s in exporter.get_finished_spans() if s.name.startswith("cam.")]
+    r.table(["span", "what", "status", "ms"], _span_tree(spans))
+    names = [s.name for s in spans]
+    r.check("spans nest pipeline run > step > agent run > sub-agent > tool call",
+            res.ok and names.count("cam.subagent") == 1 and names.count("cam.tool_call") == 1
+            and names.count("cam.pipeline_run") == 1)  # fmt: skip
+    points: dict[str, float] = {}
+    for rm in reader.get_metrics_data().resource_metrics:
+        for sm in rm.scope_metrics:
+            for metric in sm.metrics:
+                for p in metric.data.data_points:
+                    key = (
+                        metric.name
+                        + "{"
+                        + ",".join(f"{k}={v}" for k, v in sorted(p.attributes.items()))
+                        + "}"
+                    )
+                    points[key] = getattr(p, "value", None) or getattr(p, "count", 0)
+    prefixes = (
+        "cam_pipeline_runs_total",
+        "cam_pipeline_steps_total{pipeline=crashy",
+        "cam_tool_calls_total",
+        "cam_subagent",
+        "cam_sessions_active",
+        "cam_credential_refresh",
+    )
+    wanted = [k for k in sorted(points) if k.startswith(prefixes)]
+    r.table(["metric", "value"], [[k, v] for k, v in list(points.items()) if k in wanted][:20])
+    r.check("metrics were recorded", any(k.startswith("cam_agent_runs_total") for k in points))
+
+    r.h("4. Retention: partitions and pruning")
+    svc = MaintenanceService(db)
+    parts = await svc.ensure_partitions(2)
+    r.p(f"Created partitions: {', '.join(parts.created) or '-'}; existing: {', '.join(parts.existing) or '-'}"
+        + (f"; skipped: {json.dumps(parts.skipped)}" if parts.skipped else ""))  # fmt: skip
+    r.table(["partition", "from", "to", "rows (estimate)"],
+            [[p.name, p.lower or "default", p.upper or "", p.rows] for p in await svc.partitions()])  # fmt: skip
+    dry = await svc.prune(30, dry_run=True)
+    r.p(f"`cam db maintain --retention-days 30 --dry-run` would delete {dry.pipeline_runs} pipeline runs and "
+        f"{dry.agent_runs} agent runs (nothing here is that old yet).")  # fmt: skip
+    r.check("partitions exist for the coming months", len(parts.created) + len(parts.existing) >= 2)
+
+    r.h("5. Live: a tenant's own Copilot token, read from encrypted storage")
+    token = os.environ.pop("COPILOT_GITHUB_TOKEN", "")
+    if not token:
+        r.p("`COPILOT_GITHUB_TOKEN` is not set for this run, so the live part was skipped.")
+        await db.dispose()
+        return
+    r.p("The token is stored as an encrypted credential and bound to tenant `acme`; it is removed from this "
+        "process's environment first, so the session can only use the stored one. One premium request.")  # fmt: skip
+    registry = ToolRegistry()
+    registry.register(read_repo_file, description="Read a file from the application's repository")
+    async with open_admin(CamSettings(dsn=dsn), actor=admin_actor, key_provider=keys) as admin:
+        await admin.put_credential(
+            CredentialSpec(name="copilot-acme", kind="bearer", secret={"token": token})
+        )
+    async with AgentManager(CamSettings(dsn=dsn), application="tenant-demo", registry=registry, actor=admin_actor,
+                            key_provider=keys, create_application=True) as am:  # fmt: skip
+        r.check("this process has no Copilot token of its own", am.clients.token is None)
+        await am.admin.bind_copilot_token("tenant-demo", "copilot-acme", tenant_id="acme")
+        from cam.specs import PromptSpec
+
+        pv = await am.prompts.new_version(PromptSpec(
+            name="reader", template="You are code-reader. Use read_repo_file to read files; never guess.",
+        ))  # fmt: skip
+        await am.prompts.set_label("reader", "prod", version=pv.version)
+        await am.agents.save_draft(AgentSpec(name="code-reader", description="Reads login.py", model="auto",
+                                             prompt="reader@prod", tools=["read_repo_file"]))  # fmt: skip
+        await am.agents.publish("code-reader", label="prod")
+        exporter.clear()
+        live = await am.run_agent("code-reader", "Read login.py and say in one sentence what an empty password does.",
+                                  tenant_id="acme", timeout_s=180)  # fmt: skip
+        r.p(f"Answer: _{(live.text or live.error or '')[:300]}_")
+        r.check("the acme session ran on the stored token", live.ok, live.error or "")
+        events = await am.runs.events(live.run_id)
+        r.check("the token appears in no stored event or output", token not in json.dumps(events, default=str)
+                and token not in (live.text or ""))  # fmt: skip
+        spans = [s for s in exporter.get_finished_spans() if s.name.startswith("cam.")]
+        r.table(["span", "what", "status", "ms"], _span_tree(spans))
+        r.check("the live session produced tool-call spans", any(s.name == "cam.tool_call" for s in spans))
+    await db.dispose()
+
+
 PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {
-    1: phase1, 2: phase2, 3: phase3, 4: phase4, 5: phase5,
+    1: phase1, 2: phase2, 3: phase3, 4: phase4, 5: phase5, 6: phase6,
 }  # fmt: skip
 
 

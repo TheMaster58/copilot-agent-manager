@@ -133,6 +133,64 @@ def db_current(dsn: DsnOpt = None) -> None:
     console.print(f"database: {_run(lambda: migrate.current(url))}  package head: {migrate.head_revision()}")
 
 
+@db_app.command("maintain")
+def db_maintain(
+    retention_days: Annotated[float | None, typer.Option(help="delete finished runs older than this")] = None,
+    months_ahead: Annotated[int, typer.Option(help="run_events partitions to create ahead")] = 2,
+    app_: AppOpt = None,
+    dry_run: bool = False,
+    dsn: DsnOpt = None,
+) -> None:
+    """Create run_events partitions ahead of time and, with --retention-days, prune old runs. Run it daily."""
+    from cam.db.engine import Database
+    from cam.services.maintenance import MaintenanceService
+
+    settings = _settings(dsn)
+
+    async def go() -> Any:
+        db = Database(settings.admin_dsn or settings.dsn)
+        try:
+            svc = MaintenanceService(db)
+            parts = await svc.ensure_partitions(months_ahead) if not dry_run else None
+            pruned = (
+                await svc.prune(retention_days, application=app_, dry_run=dry_run) if retention_days else None
+            )
+            return parts, pruned
+        finally:
+            await db.dispose()
+
+    parts, pruned = _run(go)
+    if parts is not None:
+        console.print(f"partitions created: {', '.join(parts.created) or '-'}; "
+                      f"existing: {', '.join(parts.existing) or '-'}")  # fmt: skip
+        for name, why in parts.skipped.items():
+            console.print(f"[yellow]skipped {name}:[/yellow] {why}")
+    if pruned is not None:
+        verb = "would delete" if pruned.dry_run else "deleted"
+        console.print(f"{verb} {pruned.pipeline_runs} pipeline runs, {pruned.agent_runs} agent runs and "
+                      f"{pruned.run_events} events finished before {pruned.cutoff:%Y-%m-%d %H:%M} UTC; "
+                      f"dropped partitions: {', '.join(pruned.partitions_dropped) or '-'}")  # fmt: skip
+
+
+@db_app.command("partitions")
+def db_partitions(dsn: DsnOpt = None) -> None:
+    """run_events partitions and their estimated row counts."""
+    from cam.db.engine import Database
+    from cam.services.maintenance import MaintenanceService
+
+    settings = _settings(dsn)
+
+    async def go() -> Any:
+        db = Database(settings.admin_dsn or settings.dsn)
+        try:
+            return await MaintenanceService(db).partitions()
+        finally:
+            await db.dispose()
+
+    _table("run_events partitions", ["partition", "from", "to", "rows (estimate)"],
+           [[p.name, p.lower or "default", p.upper or "", p.rows] for p in _run(go)])  # fmt: skip
+
+
 # apply -----------------------------------------------------------------------
 @app.command("apply")
 def apply_cmd(path: Path, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
@@ -628,7 +686,7 @@ def secrets_list(owner_app: str | None = None, dsn: DsnOpt = None, actor: ActorO
 
 @secrets_app.command("rekey")
 def secrets_rekey(to: str | None = None, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
-    """Re-wrap every data key under the newest key in CAM_MASTER_KEYS (or --to local:v3)."""
+    """Re-wrap every data key under the current key-encryption key (or --to KEK-ID). Safe under traffic."""
 
     async def go() -> Any:
         async with _admin(dsn, actor) as admin:
@@ -638,6 +696,55 @@ def secrets_rekey(to: str | None = None, dsn: DsnOpt = None, actor: ActorOpt = N
     console.print(f"re-wrapped {r.moved} credentials under {r.kek_id}")
     if r.failed:
         console.print(f"[yellow]could not unwrap (old key missing?):[/yellow] {', '.join(r.failed)}")
+
+
+@secrets_app.command("copilot-bind")
+def secrets_copilot_bind(
+    credential: str,
+    app_: AppOpt = None,
+    tenant: str | None = None,
+    dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:
+    """Use a stored 'bearer' credential as the Copilot token of an application (or one --tenant of it)."""
+    if not app_:
+        raise typer.BadParameter("--app is required")
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.bind_copilot_token(app_, credential, tenant_id=tenant)
+
+    b = _run(go)
+    console.print(
+        f"{b.application}{'/' + b.tenant_id if b.tenant_id else ''} now uses {b.credential} for Copilot"
+    )
+
+
+@secrets_app.command("copilot-unbind")
+def secrets_copilot_unbind(app_: AppOpt = None, tenant: str | None = None, dsn: DsnOpt = None,
+                           actor: ActorOpt = None) -> None:  # fmt: skip
+    """Stop using a stored Copilot token (the process's COPILOT_GITHUB_TOKEN applies again)."""
+    if not app_:
+        raise typer.BadParameter("--app is required")
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.unbind_copilot_token(app_, tenant_id=tenant)
+
+    console.print("removed" if _run(go) else "nothing was bound")
+
+
+@secrets_app.command("copilot-list")
+def secrets_copilot_list(app_: AppOpt = None, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    """Which Copilot token each application and tenant uses."""
+
+    async def go() -> Any:
+        async with _admin(dsn, actor) as admin:
+            return await admin.copilot_tokens(app_)
+
+    _table("Copilot tokens", ["application", "tenant", "credential", "bound by", "at"],
+           [[b.application, b.tenant_id or "(all)", b.credential, b.created_by, b.created_at]
+            for b in _run(go)])  # fmt: skip
 
 
 def _read_secret(kind: str, fields: list[str] | None, stdin_json: bool) -> dict[str, Any]:

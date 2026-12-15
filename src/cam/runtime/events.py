@@ -81,6 +81,11 @@ def _snake_keys(value: Any) -> Any:
     return value
 
 
+def scrub(value: Any, secrets: tuple[str, ...]) -> Any:
+    """Replace every secret value inside ``value`` (strings, dicts, lists) with a placeholder."""
+    return _scrub(value, secrets)
+
+
 def _scrub(value: Any, secrets: tuple[str, ...]) -> Any:
     if not secrets:
         return value
@@ -150,13 +155,16 @@ class EventRecorder:
         flush_every: int = 200,
         flush_interval_s: float = 0.25,
         start_seq: int = 0,
+        observer: Callable[[str, str | None, dict[str, Any], str], None] | None = None,
     ) -> None:
         self._db = db
         self.run_id = run_id
         self._root = root_name
         self._bus = bus
         self._scrub = scrub
+        self.secrets = scrub
         self._seq = start_seq  # a resumed session appends after the events already stored
+        self._observer = observer
         self._buffer: list[dict[str, Any]] = []
         self._flush_every = flush_every
         self._interval = flush_interval_s
@@ -176,6 +184,11 @@ class EventRecorder:
             data = {"value": data}
         data = _scrub(_snake_keys(data), self._scrub)
         self._track(etype, agent_id, data)
+        if self._observer is not None:
+            try:
+                self._observer(etype, agent_id, data, self.agent_names.get(agent_id or "", self._root))
+            except Exception:  # telemetry must never break a run
+                log.debug("event observer failed", exc_info=True)
         self.record(etype, data, sdk_agent_id=agent_id)
 
     def record(self, etype: str, data: dict[str, Any], *, sdk_agent_id: str | None = None) -> None:

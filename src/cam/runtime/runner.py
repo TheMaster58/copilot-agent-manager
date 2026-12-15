@@ -16,18 +16,20 @@ from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, select
 
+from cam import observability as obs
 from cam.db import models as m
 from cam.db.engine import Database
 from cam.errors import CamError
 from cam.mcp.auth import Injected, McpAuthService
 from cam.registry.tools import ToolRegistry
-from cam.runtime.events import EventBus, EventRecorder
+from cam.runtime.events import EventBus, EventRecorder, scrub
 from cam.runtime.render import SkillMaterializer, render_all
 from cam.runtime.resolved import ResolvedAgent, RunContext
 from cam.runtime.resolver import AgentResolver
 from cam.runtime.schema import strip_optional_nulls, to_strict_schema
 from cam.sdk.builder import SessionConfigBuilder
 from cam.sdk.client import ClientManager
+from cam.sdk.copilot_auth import CopilotAuthService
 
 _FENCE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.S)
 
@@ -94,8 +96,10 @@ class AgentRunner:
         skills: SkillMaterializer,
         bus: EventBus,
         default_timeout_s: float = 300.0,
+        copilot: CopilotAuthService | None = None,
     ) -> None:
         self._db = db
+        self._copilot = copilot
         self._app = application
         self._resolver = AgentResolver(db, application, registry)
         self._clients = clients
@@ -199,6 +203,11 @@ class AgentRunner:
                         srv.server_id, root.application_id, ctx.tenant_id
                     )
         fingerprints = {k: v.fingerprint for k, v in injected.items() if v.fingerprint}
+        tenant_token = (
+            await self._copilot.resolve(root.application_id, ctx.tenant_id) if self._copilot else None
+        )
+        if tenant_token is not None:
+            fingerprints["copilot"] = f"{tenant_token.scope}:{tenant_token.fingerprint}"
         skill_dirs = await self._skills.directories([s for a in root.all_agents() for s in a.skills])
 
         if new_row is not None:
@@ -212,7 +221,10 @@ class AgentRunner:
                     )
                 )  # fmt: skip
 
-        scrub = tuple(sorted({x for inj in injected.values() for x in inj.scrub}, key=len, reverse=True))
+        secrets_ = {x for inj in injected.values() for x in inj.scrub}
+        if tenant_token is not None:
+            secrets_.add(tenant_token.token)
+        scrub = tuple(sorted(secrets_, key=len, reverse=True))
         recorder = EventRecorder(
             self._db, ctx.run_id, root.name, bus=self._bus, scrub=scrub, start_seq=start_seq
         )
@@ -224,7 +236,8 @@ class AgentRunner:
             if tools:
                 recorder.record("mcp.tool_unavailable", {"agent": agent_name, "tools": tools})
 
-        built = SessionConfigBuilder(github_token=self._clients.token).build(
+        github_token = tenant_token.token if tenant_token is not None else self._clients.token
+        built = SessionConfigBuilder(github_token=github_token).build(
             root, prompts, ctx, application=self._app, injected=injected, skill_dirs=skill_dirs,
             agent_names=lambda aid: recorder.agent_names.get(aid or "", root.name),
             on_scope_denied=lambda agent, tool: recorder.record("cam.mcp_scope_denied", {"agent": agent, "tool": tool}),
@@ -235,40 +248,77 @@ class AgentRunner:
         text: str | None = None
         data: Any = None
         error: str | None = None
-        async with self._clients.sessions:
-            session = None
+        result: AgentResult | None = None
+        span_attrs = {
+            "cam.application": self._app, "cam.agent": root.name, "cam.agent.version": root.version,
+            "cam.prompt.version": root.prompt_version, "cam.tenant": ctx.tenant_id, "cam.run_id": str(ctx.run_id),
+            "gen_ai.request.model": root.model, "cam.resumed": resuming,
+        }  # fmt: skip
+        with obs.span("cam.agent_run", **span_attrs) as sp:
+            spans = obs.SessionSpans(sp, root.name)
+            recorder._observer = spans.on_event
+            obs.METRICS.add("cam_sessions_active", 1)
             try:
-                client = await self._clients.client()
-                if resuming:
-                    recorder.record("cam.session_resume", {"session_id": ctx.session_id})
+                async with self._clients.sessions:
+                    session = None
                     try:
-                        session = await client.resume_session(ctx.session_id, **_resume_kwargs(built.kwargs))
+                        client = await self._clients.client()
+                        if resuming:
+                            recorder.record("cam.session_resume", {"session_id": ctx.session_id})
+                            try:
+                                session = await client.resume_session(
+                                    ctx.session_id, **_resume_kwargs(built.kwargs)
+                                )
+                            except Exception as exc:
+                                raise _ResumeFailed(
+                                    f"interrupted: the session could not be resumed: {exc}"
+                                ) from exc
+                        else:
+                            session = await client.create_session(**built.kwargs)
+                        session.on(recorder.handle)
+                        text, data, error = await self._converse(
+                            session, recorder, prompt, output, schema, timeout_s or self._timeout
+                        )
+                    except asyncio.CancelledError:
+                        error = "cancelled"
+                        raise
+                    except _ResumeFailed as exc:
+                        error = str(exc)
                     except Exception as exc:
-                        raise _ResumeFailed(f"interrupted: the session could not be resumed: {exc}") from exc
-                else:
-                    session = await client.create_session(**built.kwargs)
-                session.on(recorder.handle)
-                text, data, error = await self._converse(
-                    session, recorder, prompt, output, schema, timeout_s or self._timeout
-                )
-            except asyncio.CancelledError:
-                error = "cancelled"
-                raise
-            except _ResumeFailed as exc:
-                error = str(exc)
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                if recorder.totals.errors:
-                    error += f" (session errors: {'; '.join(recorder.totals.errors[:3])})"
+                        error = f"{type(exc).__name__}: {exc}"
+                        if recorder.totals.errors:
+                            error += f" (session errors: {'; '.join(recorder.totals.errors[:3])})"
+                    finally:
+                        if session is not None:
+                            try:
+                                await session.disconnect()
+                            except Exception:  # pragma: no cover
+                                pass
+                        await recorder.close()
+                        result = await self._finish(root, ctx, recorder, text, data, error, started, dropped)
             finally:
-                if session is not None:
-                    try:
-                        await session.disconnect()
-                    except Exception:  # pragma: no cover
-                        pass
-                await recorder.close()
-                result = await self._finish(root, ctx, recorder, text, data, error, started, dropped)
+                obs.METRICS.add("cam_sessions_active", -1)
+                spans.close()
+                if result is not None:
+                    self._observe(sp, root, result)
+        assert result is not None
         return result
+
+    @staticmethod
+    def _observe(sp: Any, root: ResolvedAgent, result: AgentResult) -> None:
+        obs.finish(sp, ok=result.ok, error=result.error, **{
+            "cam.status": result.status, "gen_ai.usage.input_tokens": result.input_tokens,
+            "gen_ai.usage.output_tokens": result.output_tokens, "cam.tool_calls": result.tool_calls,
+            "cam.subagents": ",".join(result.subagents_used),
+        })  # fmt: skip
+        obs.METRICS.add("cam_agent_runs_total", agent=root.name, status=result.status)
+        obs.METRICS.observe("cam_agent_run_duration_seconds", result.duration_ms / 1000, agent=root.name)
+        obs.METRICS.add(
+            "cam_tokens_total", result.input_tokens, agent=root.name, model=root.model, direction="input"
+        )
+        obs.METRICS.add(
+            "cam_tokens_total", result.output_tokens, agent=root.name, model=root.model, direction="output"
+        )
 
     async def _converse(
         self,
@@ -341,6 +391,16 @@ class AgentRunner:
         t = recorder.totals
         duration = int((time.monotonic() - started) * 1000)
         status = "failed" if error else "succeeded"
+        # A model can repeat a secret it saw (an MCP header, the Copilot token): scrub the outcome
+        # the same way as the events, both where it is stored and where it is returned.
+        secrets_ = recorder.secrets
+        text, error = scrub(text, secrets_), scrub(error, secrets_)
+        if isinstance(data, BaseModel):
+            dumped = scrub(data.model_dump(mode="json"), secrets_)
+            if dumped != data.model_dump(mode="json"):
+                data = type(data).model_validate(dumped)
+        else:
+            data = scrub(data, secrets_)
         async with self._db.transaction() as s:
             row = await s.get_one(m.AgentRun, ctx.run_id)
             row.status = status
