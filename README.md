@@ -6,8 +6,8 @@ Agents, prompts, tools, skills, MCP servers and pipelines are stored and version
 Postgres, so the projects that use them can publish, label and roll back agents
 without redeploying code.
 
-> Status: **Phase 4 – pipelines**: agents run through the Copilot SDK, alone or as steps of a
-> pipeline that cam executes. Workers, resume and approvals arrive in Phase 5. See the [roadmap](#roadmap).
+> Status: **Phase 5 – durability**: pipelines run inline or on workers, survive crashes, pause for
+> approvals and can be cancelled. Hardening (telemetry, KMS, load tests) is Phase 6. See the [roadmap](#roadmap).
 
 ## What Phase 1 gives you
 
@@ -19,6 +19,35 @@ without redeploying code.
 - **`cam apply`**: keep definitions in YAML in Git and apply them; unchanged items are left alone.
 - **Postgres schema** in its own `agent_manager` schema, managed by Alembic migrations that do not
   clash with your own.
+
+## What Phase 5 adds
+
+- **Workers.** `am.pipelines.start(...)` queues a run; `cam worker --app my-app --import my_project.cam`
+  (or `am.pipelines.worker().run(stop=event)`) claims runs with `FOR UPDATE SKIP LOCKED`, so any number
+  of workers share one queue. A worker wakes on Postgres `NOTIFY` and also polls.
+- **Leases and crash recovery.** Every execution holds a lease (`CAM_LEASE_S`, default 30 s, renewed every
+  third). If a process dies, another worker takes the run once the lease expires:
+  - finished steps and finished parallel items are not run again;
+  - an interrupted step continues in the same attempt, so it does not use up a retry, and a transform
+    keeps its `step_run_id` idempotency key;
+  - an interrupted agent session is reopened with the SDK's `resume_session` and asked to continue,
+    falling back to a new session when its state is gone.
+  On SIGTERM a worker gives runs `grace_s` to finish, then hands them over at once.
+- **Approval steps.** `type: approval` parks the run as `waiting` (no lease held) until
+  `am.pipelines.approve(run_id, step, by=..., approved=...)` or `cam pipelines approve|reject`. They support
+  `approvers`, `timeout_s` with `on_timeout`, and `on_reject: fail | continue`; later steps can branch on
+  `steps.<key>.output.approved`.
+- **Cancel.** `am.pipelines.cancel(run_id)` / `cam pipelines cancel`: queued and waiting runs stop at once,
+  running ones within a third of the lease, with open sessions aborted.
+- **OAuth refresh under load.** Concurrent sessions share one token refresh per process, and the row lock
+  covers other processes. A refresh no longer holds a pooled connection while waiting for another.
+
+```python
+run_id = await am.pipelines.start("release", {"what": "v2"})        # a worker picks it up
+...
+await am.pipelines.approve(run_id, "review", by="lead@example.com")  # the run is queued again
+result = await am.pipelines.result(run_id)
+```
 
 ## What Phase 4 adds
 
@@ -201,9 +230,9 @@ ruff check . && mypy src
 | 1 | Registry: applications, prompts, skills, tools, agents, labels, `cam apply` | ✅ v0.1.0 |
 | 2 | MCP servers, tool discovery, app and agent tool limits, encrypted credentials | ✅ v0.2.0 |
 | 3 | Runtime: run agents and sub-agents through the Copilot SDK | ✅ v0.3.0 |
-| 4 | Pipelines: DAG engine, agent / parallel / transform steps, inline runs | ✅ this release |
-| 5 | Durability: workers, leases, resume, approvals, cancel | next |
-| 6 | Hardening: telemetry, KMS, load tests | |
+| 4 | Pipelines: DAG engine, agent / parallel / transform steps, inline runs | ✅ v0.4.0 |
+| 5 | Durability: workers, leases, crash recovery with `resume_session`, approvals, cancel | ✅ this release |
+| 6 | Hardening: telemetry, KMS, tenant credentials, retention, load tests | next |
 
 Each phase ships with a **Phase demo** workflow (Actions → Phase demo → Run workflow) that runs an
 end-to-end scenario and writes the results to the run summary.

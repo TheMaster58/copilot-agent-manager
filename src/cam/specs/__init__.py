@@ -258,12 +258,17 @@ class StepSpec(_Spec):
       ``config.max_concurrency`` limits sessions; ``config.fail_fast`` (default true) cancels
       the other items when one fails.
     * ``transform``: calls the function registered as ``config.fn`` with ``@cam.transform``.
+    * ``approval``: pauses the run until a person decides. ``config.message`` (a template) says what
+      to decide; ``config.approvers`` limits who may (default: anyone); after ``config.timeout_s``
+      the step resolves as ``config.on_timeout`` (``reject``, the default, or ``approve``). A
+      rejection fails the run unless ``config.on_reject`` is ``continue``; the step's output is
+      ``{approved, by, note, at}`` either way, so later steps can branch with ``when``.
 
     Templates and expressions are Jinja2 and see ``input``, ``steps.<key>.output`` and ``run``.
     """
 
     key: str
-    type: Literal["agent", "parallel", "transform"]
+    type: Literal["agent", "parallel", "transform", "approval"]
     agent: str | None = Field(default=None, description="Agent ref for agent and parallel steps")
     entry_agent: str | None = None
     input_template: str = ""
@@ -310,6 +315,22 @@ class StepSpec(_Spec):
             if not isinstance(self.config.get("fn"), str):
                 raise ValueError(f"step {self.key!r}: a transform step needs config.fn")
             unknown = set()  # the rest of config is passed to the function
+        elif self.type == "approval":
+            unknown = set(self.config) - {"message", "approvers", "timeout_s", "on_timeout", "on_reject"}
+            approvers = self.config.get("approvers", [])
+            if not isinstance(approvers, list) or not all(isinstance(a, str) and a for a in approvers):
+                raise ValueError(f"step {self.key!r}: config.approvers must be a list of names")
+            timeout = self.config.get("timeout_s")
+            if timeout is not None and (not isinstance(timeout, int) or timeout <= 0):
+                raise ValueError(f"step {self.key!r}: config.timeout_s must be a positive whole number")
+            if self.config.get("on_timeout", "reject") not in ("reject", "approve"):
+                raise ValueError(f"step {self.key!r}: config.on_timeout must be reject or approve")
+            if self.config.get("on_reject", "fail") not in ("fail", "continue"):
+                raise ValueError(f"step {self.key!r}: config.on_reject must be fail or continue")
+            if self.retry.max_attempts != 1 or self.output_schema is not None or self.input_template:
+                raise ValueError(
+                    f"step {self.key!r}: approval steps take no retry, output_schema or input_template"
+                )
         else:
             unknown = set(self.config)
         if unknown:

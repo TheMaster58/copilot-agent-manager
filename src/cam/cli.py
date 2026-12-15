@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -977,47 +978,176 @@ def pipelines_history(name: str, app_: AppOpt = None, dsn: DsnOpt = None) -> Non
            [[h.label, h.from_version, h.to_version, h.moved_by, h.reason, h.moved_at] for h in _run(go)])  # fmt: skip
 
 
-@pipelines_app.command("run")
-def pipelines_run(
-    ref: str,
-    input_json: Annotated[str, typer.Option("--input", "-i", help="run input as JSON, or @file.json")] = "{}",
-    import_: Annotated[
-        list[str] | None,
-        typer.Option("--import", help="Python module that registers transforms and tools (repeat)"),
-    ] = None,
-    tenant: str | None = None,
-    app_: AppOpt = None,
-    dsn: DsnOpt = None,
-    actor: ActorOpt = None,
-) -> None:
-    """Run a pipeline inline to the end (needs COPILOT_GITHUB_TOKEN; uses premium requests)."""
+ImportOpt = Annotated[
+    list[str] | None,
+    typer.Option("--import", help="Python module that registers transforms and tools (repeat)"),
+]
+InputOpt = Annotated[str, typer.Option("--input", "-i", help="run input as JSON, or @file.json")]
+
+
+def _imports(modules: list[str] | None) -> None:
     import importlib
+
+    for mod in modules or []:
+        importlib.import_module(mod)
+
+
+def _payload(input_json: str) -> Any:
     from pathlib import Path
 
-    from cam.registry.tools import default_registry
-
-    for mod in import_ or []:
-        importlib.import_module(mod)
     raw = Path(input_json[1:]).read_text("utf-8") if input_json.startswith("@") else input_json
     try:
-        payload = json.loads(raw)
+        return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise typer.BadParameter(f"--input is not valid JSON: {exc}") from exc
 
-    async def go() -> Any:
-        async with AgentManager.from_settings(_settings(dsn), application=app_, actor=actor,
-                                              registry=default_registry) as am:  # fmt: skip
-            return await am.pipelines.run(ref, payload, tenant_id=tenant)
 
-    r = _run(go)
+def _show_result(r: Any) -> None:
     console.print(f"pipeline run {r.run_id}: {r.status} in {r.duration_ms} ms, "
                   f"tokens {r.input_tokens}+{r.output_tokens}")  # fmt: skip
     _table("steps", ["step", "status", "attempts", "sessions", "ms", "error"],
            [[k, s.status, s.attempts, len(s.agent_run_ids), s.duration_ms, (s.error or "")[:120]]
             for k, s in r.steps.items()])  # fmt: skip
-    console.print(json.dumps(r.output, indent=2)[:4000] if r.ok else f"[red]{r.error}[/red]")
-    if not r.ok:
+    if r.status == "waiting":
+        console.print(f"waiting for: {', '.join(r.waiting_for)}; decide with "
+                      f"`cam pipelines approve {r.run_id} STEP` (or reject), then `cam pipelines resume` "
+                      "or let a worker continue it")  # fmt: skip
+    elif r.ok:
+        console.print(json.dumps(r.output, indent=2)[:4000])
+    else:
+        console.print(f"[red]{r.error}[/red]")
+
+
+def _manager_with(dsn: str | None, app_: str | None, actor: str | None) -> AgentManager:
+    from cam.registry.tools import default_registry
+
+    return AgentManager.from_settings(
+        _settings(dsn), application=app_, actor=actor, registry=default_registry
+    )
+
+
+@pipelines_app.command("run")
+def pipelines_run(
+    ref: str, input_json: InputOpt = "{}", import_: ImportOpt = None, tenant: str | None = None,
+    app_: AppOpt = None, dsn: DsnOpt = None, actor: ActorOpt = None,
+) -> None:  # fmt: skip
+    """Run a pipeline here until it finishes or waits for an approval (needs COPILOT_GITHUB_TOKEN)."""
+    _imports(import_)
+    payload = _payload(input_json)
+
+    async def go() -> Any:
+        async with _manager_with(dsn, app_, actor) as am:
+            return await am.pipelines.run(ref, payload, tenant_id=tenant)
+
+    r = _run(go)
+    _show_result(r)
+    if r.status in ("failed", "cancelled"):
         raise typer.Exit(1)
+
+
+@pipelines_app.command("start")
+def pipelines_start(
+    ref: str, input_json: InputOpt = "{}", tenant: str | None = None, app_: AppOpt = None, dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:  # fmt: skip
+    """Queue a run for `cam worker` and print its id."""
+    payload = _payload(input_json)
+
+    async def go() -> Any:
+        async with _manager(dsn, app_) as am:
+            am.actor = actor
+            return await am.pipelines.start(ref, payload, tenant_id=tenant)
+
+    console.print(str(_run(go)))
+
+
+@pipelines_app.command("resume")
+def pipelines_resume(
+    run_id: str, import_: ImportOpt = None, app_: AppOpt = None, dsn: DsnOpt = None, actor: ActorOpt = None
+) -> None:
+    """Execute a queued, approved or abandoned run here (needs COPILOT_GITHUB_TOKEN for agent steps)."""
+    _imports(import_)
+
+    async def go() -> Any:
+        async with _manager_with(dsn, app_, actor) as am:
+            return await am.pipelines.execute(uuid.UUID(run_id))
+
+    r = _run(go)
+    _show_result(r)
+    if r.status in ("failed", "cancelled"):
+        raise typer.Exit(1)
+
+
+def _decide(run_id: str, step: str, approved: bool, note: str | None, app_: str | None, dsn: str | None,
+            actor: str | None) -> None:  # fmt: skip
+    if not actor:
+        raise typer.BadParameter("--actor is required: it is recorded as the decision maker")
+
+    async def go() -> Any:
+        async with _manager(dsn, app_) as am:
+            am.actor = actor
+            return await am.pipelines.approve(uuid.UUID(run_id), step, approved=approved, note=note)
+
+    status = _run(go)
+    console.print(f"{step}: {status}; the run is queued again")
+
+
+@pipelines_app.command("approve")
+def pipelines_approve(
+    run_id: str, step: str, note: str | None = None, app_: AppOpt = None, dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:  # fmt: skip
+    """Approve a waiting approval step (as --actor)."""
+    _decide(run_id, step, True, note, app_, dsn, actor)
+
+
+@pipelines_app.command("reject")
+def pipelines_reject(
+    run_id: str, step: str, note: str | None = None, app_: AppOpt = None, dsn: DsnOpt = None,
+    actor: ActorOpt = None,
+) -> None:  # fmt: skip
+    """Reject a waiting approval step (as --actor)."""
+    _decide(run_id, step, False, note, app_, dsn, actor)
+
+
+@pipelines_app.command("cancel")
+def pipelines_cancel(run_id: str, app_: AppOpt = None, dsn: DsnOpt = None, actor: ActorOpt = None) -> None:
+    """Stop a run. A running one stops within a third of its lease."""
+
+    async def go() -> Any:
+        async with _manager(dsn, app_) as am:
+            return await am.pipelines.cancel(uuid.UUID(run_id), by=actor or "cli")
+
+    console.print(f"run {run_id}: {_run(go)}")
+
+
+@app.command("worker")
+def worker_cmd(
+    app_: AppOpt = None,
+    dsn: DsnOpt = None,
+    concurrency: Annotated[int, typer.Option(min=1, max=256)] = 4,
+    import_: ImportOpt = None,
+    poll_s: float = 1.0,
+    grace_s: float = 30.0,
+) -> None:
+    """Claim and execute this application's queued pipeline runs until stopped (Ctrl-C or SIGTERM)."""
+    import logging
+    import signal
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    _imports(import_)
+
+    async def go() -> int:
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop.set)
+        async with _manager_with(dsn, app_, None) as am:
+            worker = am.pipelines.worker(concurrency=concurrency, poll_s=poll_s, grace_s=grace_s)
+            console.print(f"worker {worker.owner} for {am.application_name}: concurrency {concurrency}")
+            return await worker.run(stop=stop)
+
+    console.print(f"executed {_run(go)} runs")
 
 
 @pipelines_app.command("runs")
@@ -1052,7 +1182,15 @@ def pipelines_run_show(
     rows: list[list[Any]] = []
     for st in r.steps:
         err = (st.error or {}).get("error")
-        rows.append([st.key, st.attempt, st.status, "", st.duration_ms, (err or "")[:100]])
+        note = ""
+        if isinstance(st.input, dict) and "approvers" in st.input:  # an approval step
+            decided = st.output or {}
+            note = (
+                f"asks: {st.input.get('message')}"
+                if st.status == "waiting"
+                else f"decided by {decided.get('by')}: {'approved' if decided.get('approved') else 'rejected'}"
+            )
+        rows.append([st.key, st.attempt, st.status, note[:100], st.duration_ms, (err or "")[:100]])
         for a in st.agent_runs:
             item = f"[{a.item}] " if a.item is not None else ""
             rows.append(["", "", a.status, f"{item}{a.agent} v{a.version} {a.input_tokens}+{a.output_tokens} tok, "

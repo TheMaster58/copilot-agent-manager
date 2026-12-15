@@ -53,6 +53,11 @@ def step_problems(st: StepSpec) -> list[str]:
             or alias in ("input", "steps", "run", "index")
         ):
             problems.append(f"{where}: config.as must be a plain name other than input, steps, run or index")
+    if st.type == "approval" and isinstance(st.config.get("message"), str):
+        try:
+            jinja().from_string(st.config["message"])
+        except TemplateSyntaxError as exc:
+            problems.append(f"{where}: config.message line {exc.lineno}: {exc.message}")
     if st.output_schema is not None:
         try:
             Draft202012Validator.check_schema(st.output_schema)

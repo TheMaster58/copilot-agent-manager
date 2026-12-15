@@ -1006,7 +1006,320 @@ def step_table(r: Report, info: Any) -> None:
         r.p(f"Run error: `{json.dumps(info.error)[:300]}`")
 
 
-PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {1: phase1, 2: phase2, 3: phase3, 4: phase4}
+# -- Phase 5 ----------------------------------------------------------------------------------
+DURABLE_APP = "qa-durable"
+CRASH_HELPER = ROOT / "tests" / "crash_worker.py"
+DEMO_SCRIPT = ROOT / "scripts" / "phase_demo.py"
+
+
+async def write_draft(ctx: Any) -> dict[str, Any]:
+    """Transform: write the approved draft test to a folder named after the pipeline run."""
+    import tempfile
+
+    out = Path(tempfile.gettempdir()) / "cam-demo-tests" / str(ctx.pipeline_run_id)
+    out.mkdir(parents=True, exist_ok=True)
+    draft = ctx.steps["draft"]
+    name = "test_" + "".join(c if c.isalnum() else "_" for c in Path(draft["filename"]).stem.lower()).removeprefix(
+        "test_") + ".py"  # fmt: skip
+    invalid = []
+    try:
+        compile(draft["code"], name, "exec")
+    except SyntaxError as exc:
+        invalid.append(f"{name}: {exc.msg} (line {exc.lineno})")
+    (out / name).write_text(draft["code"], encoding="utf-8")
+    return {"dir": str(out), "files": [name], "invalid": invalid}
+
+
+def fix_review_spec() -> Any:
+    from cam.specs import PipelineSpec, RetrySpec, StepSpec
+
+    approved = "steps.review.output.approved"
+    return PipelineSpec(
+        name="fix-review",
+        description="Draft a regression test, have a person approve it, then write and run it",
+        input_schema={"type": "object", "required": ["issue_key"], "properties": {"issue_key": {"type": "string"}}},
+        steps=[
+            StepSpec(
+                key="draft", type="agent", agent="test-writer", output_schema=GeneratedTest.model_json_schema(),
+                retry=RetrySpec(max_attempts=2, retry_on=["validation", "timeout"]),
+                input_template=(
+                    "Issue {{ input.issue_key }}: logging in with an empty password used to crash. Write one "
+                    "pytest file that checks login('alice', '') now raises ValueError('password is required')."
+                ),
+            ),
+            StepSpec(
+                key="review", type="approval", depends_on=["draft"],
+                config={"approvers": ["lead@demo"], "timeout_s": 3600, "on_timeout": "reject",
+                        "message": "Add {{ steps.draft.output.filename }} to the suite?"},
+            ),
+            StepSpec(key="write", type="transform", depends_on=["review"], config={"fn": "write_draft"},
+                     when=approved),
+            StepSpec(key="check", type="transform", depends_on=["write"], config={"fn": "run_tests"}, when=approved),
+        ],
+        output="{'file': steps.draft.output.filename, 'approved_by': steps.review.output.by, "
+        "'pytest': steps.check.output.summary if steps.check.output else none}",
+    )  # fmt: skip
+
+
+def durable_registries() -> tuple[ToolRegistry, Any]:
+    from cam import TransformRegistry
+
+    registry = ToolRegistry()
+    registry.register(read_repo_file, description="Read a file from the application's repository")
+    transforms = TransformRegistry()
+    transforms.register("write_draft", write_draft)
+    transforms.register("run_tests", run_tests)
+    return registry, transforms
+
+
+async def worker_main(dsn: str, app: str, lease: float) -> None:
+    """`--worker APP`: a real worker process for the live part of the Phase 5 demo."""
+    import signal
+
+    registry, transforms = durable_registries()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, stop.set)
+    async with AgentManager(
+        CamSettings(dsn=dsn, lease_s=lease), application=app, registry=registry, transforms=transforms,
+    ) as am:  # fmt: skip
+        await am.pipelines.worker(concurrency=2, poll_s=0.5, grace_s=1).run(stop=stop)
+
+
+async def spawn(*args: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        sys.executable, *args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+    )
+
+
+async def wait_until(check: Callable[[], Any], within: float, every: float = 0.2) -> Any:
+    import time
+
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        got = check()
+        if asyncio.iscoroutine(got):
+            got = await got
+        if got:
+            return got
+        await asyncio.sleep(every)
+    return None
+
+
+async def run_state(am: AgentManager, run_id: Any) -> Any:
+    from cam.db import models as m
+
+    async with am.db.transaction() as s:
+        row = await s.get_one(m.PipelineRun, run_id, populate_existing=True)
+        s.expunge(row)
+        return row
+
+
+async def phase5(dsn: str, r: Report) -> None:
+    import json
+    import signal
+
+    sys.path.insert(0, str(ROOT))
+    from cam.specs import PromptSpec
+    from tests.crash_worker import setup as crash_setup
+
+    model = os.environ.get("CAM_DEMO_MODEL", "auto")
+    await migrate.upgrade(dsn)
+    settings = CamSettings(dsn=dsn, lease_s=3)
+
+    r.h("1. Kill a worker with SIGKILL in the middle of a step (scripted model, free)")
+    r.p("Pipeline `crashy`: `first` → `slow` → `fan` (3 parallel sessions) → `collect` (a transform). "
+        "Worker A runs in its own process and is killed with `kill -9`; worker B is started and must "
+        "finish the run without redoing finished work. Lease: 3 s.")  # fmt: skip
+    rows: list[list[Any]] = []
+    for hang in ("slow", "fan"):
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp(prefix=f"cam-crash-{hang}-"))
+        state, marker = tmp / "state", tmp / "marker"
+        marker.mkdir()
+        app = f"crash-demo-{hang}"
+        async with AgentManager(
+            settings, application=app, registry=ToolRegistry(), create_application=True
+        ) as am:
+            await crash_setup(am)
+            run_id = await am.pipelines.start("crashy", {})
+            base = [str(CRASH_HELPER), "--dsn", dsn, "--app", app, "--state", str(state), "--marker", str(marker),
+                    "--lease", "3"]  # fmt: skip
+            a = await spawn(*base, "--hang", hang)
+            await wait_until(lambda: (marker / f"hanging-{hang}").exists() or a.returncode is not None, 60)  # noqa: B023
+            if hang == "fan":
+                calls_log = marker / "calls.log"
+                await wait_until(lambda p=calls_log: sum(x.endswith(("FAN 0", "FAN 2")) for x in
+                                                         p.read_text().splitlines()) == 2, 30)  # fmt: skip
+                await asyncio.sleep(0.3)
+            a.send_signal(signal.SIGKILL)
+            await a.wait()
+            killed = await run_state(am, run_id)
+            b = await spawn(*base)
+            done = await wait_until(lambda: _done(am, run_id), 60)  # noqa: B023
+            b.send_signal(signal.SIGTERM)
+            await b.wait()
+            seen = [ln.split("\t", 1)[1] for ln in (marker / "calls.log").read_text().splitlines()]
+            final = await run_state(am, run_id)
+            ok = done is not None and done.ok
+            rows.append([f"killed during `{hang}`", killed.status, final.status, final.claims,
+                         ", ".join(f"{c}" for c in seen)])  # fmt: skip
+            r.check(
+                f"killed during `{hang}`: worker B finished the run", ok, done.error if done else "timed out"
+            )
+            r.check(f"killed during `{hang}`: `first` ran once", seen.count("FIRST") == 1)
+            if hang == "slow":
+                r.check("the interrupted session was reopened with resume_session, not restarted",
+                        seen.count("SLOW") == 1 and seen.count("RESUME SLOW") == 1)  # fmt: skip
+            else:
+                r.check("finished parallel items were not run again; the hanging one was resumed",
+                        seen.count("FAN 0") == 1 and seen.count("FAN 2") == 1 and "RESUME FAN 1" in seen)  # fmt: skip
+            collected = (
+                (marker / "collect.log").read_text().splitlines() if (marker / "collect.log").exists() else []
+            )
+            r.check(f"killed during `{hang}`: the transform ran exactly once", len(collected) == 1)
+    r.table(["scenario", "status after kill", "final status", "claims", "model calls, in order"], rows)
+
+    r.h("2. Approvals and cancel (scripted model, free)")
+    from cam.testing.fakes import FakeCopilotClient
+
+    registry, transforms = durable_registries()
+    async with AgentManager(
+        settings, application=DURABLE_APP, registry=registry, transforms=transforms, create_application=True,
+        actor="demo",
+    ) as am:  # fmt: skip
+        await am.tools.register_builtins(["view"])
+        writer = await am.prompts.new_version(PromptSpec(
+            name="writer",
+            template="You are test-writer. Read login.py with read_repo_file, then write one self-contained pytest "
+            "file for what you are asked. The module under test is importable as `login` (`from login import "
+            "login`). Reply with JSON only: a filename like test_<what>.py and the full file content in code.",
+        ))  # fmt: skip
+        await am.prompts.set_label("writer", "prod", version=writer.version)
+        await am.agents.save_draft(AgentSpec(name="test-writer", description="Writes one pytest file", model=model,
+                                             prompt="writer@prod", tools=["read_repo_file"]))  # fmt: skip
+        await am.agents.publish("test-writer", label="prod")
+        await am.pipelines.apply(fix_review_spec())
+
+        async def fake(session: Any, prompt: str) -> str:
+            code = (
+                "import pytest\nfrom login import login\n\n\ndef test_empty_password():\n"
+                "    with pytest.raises(ValueError, match='password is required'):\n        login('alice', '')\n"
+            )
+            return json.dumps({"filename": "test_empty_password.py", "code": code})  # fmt: skip
+
+        real = am.clients._factory
+        am.clients._factory = lambda: FakeCopilotClient(fake)
+        am.clients._client = None
+        first = await am.pipelines.run("fix-review", {"issue_key": "PROJ-1"})
+        r.check("the run stopped at the approval step", first.status == "waiting" and first.waiting_for == ("review",),
+                first.status)  # fmt: skip
+        try:
+            await am.pipelines.approve(first.run_id, "review", by="intern@demo")
+            r.check("only the listed approver may decide", False)
+        except Exception as exc:
+            r.check("only the listed approver may decide", "may not decide" in str(exc), type(exc).__name__)
+        await am.pipelines.approve(first.run_id, "review", by="lead@demo", note="looks right")
+        done = await am.pipelines.execute(first.run_id)
+        r.check("after approval the run finished and pytest passed",
+                done.ok and "1 passed" in (done.output or {}).get("pytest", ""), json.dumps(done.output))  # fmt: skip
+        second = await am.pipelines.run("fix-review", {"issue_key": "PROJ-2"})
+        await am.pipelines.approve(second.run_id, "review", by="lead@demo", approved=False, note="wrong file")
+        rejected = await am.pipelines.execute(second.run_id)
+        r.check("a rejection fails the run with the reason", rejected.status == "failed"
+                and "rejected by lead@demo: wrong file" in (rejected.error or ""), rejected.error or "")  # fmt: skip
+        third = await am.pipelines.start("fix-review", {"issue_key": "PROJ-3"})
+        r.check(
+            "a queued run can be cancelled", await am.pipelines.cancel(third, by="ops@demo") == "cancelled"
+        )
+        am.clients._factory = real
+        am.clients._client = None
+
+        r.h("3. Live: kill a worker during a real Copilot session, approve, finish")
+        if not am.clients.token:
+            r.p("`COPILOT_GITHUB_TOKEN` is not set for this run, so the live part was skipped.")
+            return
+        r.p("Roughly 2 to 3 premium requests: the interrupted session, its resume (or a new session), "
+            "and possibly a repair turn.")  # fmt: skip
+        run_id = await am.pipelines.start("fix-review", {"issue_key": "PROJ-1"})
+        worker_args = [str(DEMO_SCRIPT), "--worker", DURABLE_APP, "--dsn", dsn, "--lease", "4"]
+        a = await spawn(*worker_args)
+
+        async def draft_in_progress() -> Any:
+            from sqlalchemy import func, select
+
+            from cam.db import models as m
+
+            async with am.db.transaction() as s:
+                return await s.scalar(
+                    select(func.count()).select_from(m.RunEvent)
+                    .join(m.AgentRun, m.AgentRun.id == m.RunEvent.agent_run_id)
+                    .join(m.StepRun, m.StepRun.id == m.AgentRun.step_run_id)
+                    .where(m.StepRun.pipeline_run_id == run_id, m.AgentRun.status == "running",
+                           m.RunEvent.type.in_(("assistant.turn_start", "tool.execution_start")))
+                )  # fmt: skip
+
+        in_flight = await wait_until(draft_in_progress, 120, every=0.1)
+        a.send_signal(signal.SIGKILL)
+        await a.wait()
+        r.check("worker A was killed while the draft session was in progress", bool(in_flight),
+                "the session had already finished" if not in_flight else "")  # fmt: skip
+        b = await spawn(*worker_args)
+        waiting = await wait_until(lambda: _status_in(am, run_id, ("waiting", "succeeded", "failed")), 240)
+        if waiting is not None and waiting.status == "waiting":
+            info = await am.pipelines.runs.get(run_id)
+            review = next(st for st in info.steps if st.key == "review")
+            r.p(f"Waiting for approval: _{review.input.get('message')}_")
+            await am.pipelines.approve(run_id, "review", by="lead@demo", note="approved in the demo")
+        done = await wait_until(lambda: _done(am, run_id), 120)
+        b.send_signal(signal.SIGTERM)
+        await b.wait()
+
+        info = await am.pipelines.runs.get(run_id)
+        final = await run_state(am, run_id)
+        step_table(r, info)
+        events: list[str] = []
+        for st in info.steps:
+            for ar in st.agent_runs:
+                events += [
+                    e["type"] for e in await am.runs.events(ar.id) if e["type"].startswith("cam.session")
+                ]
+        resumed = [
+            x for x in info.steps if x.key == "draft" for a_ in x.agent_runs if a_.status == "succeeded"
+        ]
+        r.p(f"Executions (claims) of the run: **{final.claims}**; session resume attempts: **{len(events)}**. "
+            + ("The killed session was reopened with `resume_session`." if events and len(resumed) == 1
+               and len(next(x for x in info.steps if x.key == "draft").agent_runs) == 1
+               else "The killed session could not be reopened, so the step continued in a new session."))  # fmt: skip
+        r.check(
+            "worker B took the run over after the lease expired", final.claims >= 2, f"claims {final.claims}"
+        )
+        r.check(
+            "the run finished after lead@demo approved",
+            done is not None and done.ok and (done.output or {}).get("approved_by") == "lead@demo",
+            (done.error if done else "timed out") or "",
+        )
+        draft_rows = [st for st in info.steps if st.key == "draft"]
+        r.check("the draft step stayed one attempt (the interruption did not use up a retry)",
+                len(draft_rows) == 1 and draft_rows[0].attempt == 1, f"{len(draft_rows)} attempt rows")  # fmt: skip
+        if done is not None and done.ok:
+            r.p(f"pytest on the approved test: **{done.output.get('pytest')}** (informational)")
+
+
+async def _done(am: AgentManager, run_id: Any) -> Any:
+    res = await am.pipelines.result(run_id)
+    return res if res.status in ("succeeded", "failed", "cancelled") else None
+
+
+async def _status_in(am: AgentManager, run_id: Any, statuses: tuple[str, ...]) -> Any:
+    res = await am.pipelines.result(run_id)
+    return res if res.status in statuses else None
+
+
+PHASES: dict[int, Callable[[str, Report], Awaitable[None]]] = {
+    1: phase1, 2: phase2, 3: phase3, 4: phase4, 5: phase5,
+}  # fmt: skip
 
 
 async def main() -> int:
@@ -1014,10 +1327,15 @@ async def main() -> int:
     ap.add_argument("--phase", type=int, default=max(PHASES), choices=sorted(PHASES))
     ap.add_argument("--dsn", default=os.environ.get("CAM_DSN"))
     ap.add_argument("--report", default=os.environ.get("GITHUB_STEP_SUMMARY"))
+    ap.add_argument("--worker", metavar="APP", help=argparse.SUPPRESS)
+    ap.add_argument("--lease", type=float, default=30.0, help=argparse.SUPPRESS)
     args = ap.parse_args()
     if not args.dsn:
         print("set CAM_DSN or pass --dsn", file=sys.stderr)
         return 2
+    if args.worker:
+        await worker_main(args.dsn, args.worker, args.lease)
+        return 0
 
     r = Report()
     try:

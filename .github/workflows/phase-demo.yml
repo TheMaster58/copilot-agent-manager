@@ -9,8 +9,8 @@ on:
       phase:
         description: Which phase to demo
         type: choice
-        options: ["4", "3", "2", "1"]
-        default: "4"
+        options: ["5", "4", "3", "2", "1"]
+        default: "5"
   pull_request:
 
 permissions:
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3", "4"]') }}
+        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3", "4", "5"]') }}
     services:
       postgres:
         image: postgres:16
@@ -47,7 +47,7 @@ jobs:
         run: uv run python scripts/phase_demo.py --phase "${{ matrix.phase }}"
         env:
           # Only the newest phase (or the one picked by hand) talks to Copilot: a few premium requests per run.
-          COPILOT_GITHUB_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || matrix.phase == '4') && secrets.COPILOT_GITHUB_TOKEN || '' }}
+          COPILOT_GITHUB_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || matrix.phase == '5') && secrets.COPILOT_GITHUB_TOKEN || '' }}
       - name: Try the CLI on the demo data (phase 1)
         if: always() && matrix.phase == '1'
         run: |
@@ -94,5 +94,17 @@ jobs:
             uv run cam pipelines show qa-from-issue --app qa-pipelines
             uv run cam pipelines runs --app qa-pipelines
             uv run cam pipelines run-show latest --app qa-pipelines
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Try the CLI on the demo data (phase 5)
+        if: always() && matrix.phase == '5'
+        run: |
+          {
+            echo "### CLI output"
+            echo '```'
+            uv run cam pipelines runs --app qa-durable
+            uv run cam pipelines run-show latest --app qa-durable
+            uv run cam pipelines runs --app crash-demo-fan
+            uv run cam pipelines run-show latest --app crash-demo-fan
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

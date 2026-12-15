@@ -8,16 +8,22 @@
 
     am = AgentManager(settings, application="x", copilot_client_factory=lambda: FakeCopilotClient(script))
 
-``create_session`` checks its keyword arguments against the real SDK's signature
-when ``microsoft-copilot-sdk`` is installed, so option-name mistakes fail tests.
+``create_session`` and ``resume_session`` check their keyword arguments against the real
+SDK's signatures when ``microsoft-copilot-sdk`` is installed, so option-name mistakes fail tests.
+
+Pass ``state_dir`` to keep each session's prompts on disk, the way the in-process runtime keeps
+session state under its base directory: another process with the same ``state_dir`` can then
+``resume_session`` it. A resumed session has ``resumed=True`` and ``history`` (earlier prompts).
 """
 
 from __future__ import annotations
 
 import inspect
 import itertools
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -76,6 +82,8 @@ class FakeSession:
         self._handlers: list[Callable[[Any], None]] = []
         self.calls: list[ToolCallRecord] = []
         self.prompts: list[str] = []
+        self.resumed = False
+        self.history: list[str] = []
         self.disconnected = False
         self._ids = itertools.count(1)
         tools = (kwargs.get("tools") or {}).get("definitions") or []
@@ -169,6 +177,7 @@ class FakeSession:
 
     async def send_and_wait(self, prompt: str, *, response_schema: Any = None, **_: Any) -> FakeEvent:
         self.prompts.append(prompt)
+        self.client._save(self)
         text = await self.client.script(self, prompt)
         self.emit("assistant.message", {"content": text})
         self.emit("session.idle", {})
@@ -184,6 +193,7 @@ class FakeCopilotClient:
     sessions: list[FakeSession] = field(default_factory=list)
     started: bool = False
     models_available: list[str] = field(default_factory=lambda: ["fake-model"])
+    state_dir: Path | None = None
 
     async def start(self) -> None:
         self.started = True
@@ -198,15 +208,40 @@ class FakeCopilotClient:
         _check_against_sdk(kwargs)
         session = FakeSession(self, kwargs)
         self.sessions.append(session)
+        self._save(session)
         return session
 
+    async def resume_session(self, session_id: str, **kwargs: Any) -> FakeSession:
+        _check_against_sdk(kwargs, method="resume_session")
+        path = self._path(session_id)
+        if path is None or not path.exists():
+            raise RuntimeError(f"Session not found: {session_id}")
+        session = FakeSession(self, {**kwargs, "session_id": session_id})
+        session.resumed = True
+        session.history = json.loads(path.read_text("utf-8"))["prompts"]
+        self.sessions.append(session)
+        return session
 
-def _check_against_sdk(kwargs: dict[str, Any]) -> None:
+    def _path(self, session_id: str | None) -> Path | None:
+        if self.state_dir is None or not session_id:
+            return None
+        return Path(self.state_dir) / f"{session_id}.json"
+
+    def _save(self, session: FakeSession) -> None:
+        path = self._path(session.session_id)
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"prompts": [*session.history, *session.prompts]}), "utf-8")
+
+
+def _check_against_sdk(kwargs: dict[str, Any], method: str = "create_session") -> None:
     try:
         from copilot import CopilotClient
     except ImportError:  # pragma: no cover
         return
-    params = set(inspect.signature(CopilotClient.create_session).parameters) - {"self"}
+    params = set(inspect.signature(getattr(CopilotClient, method)).parameters) - {"self"}
+    if method == "resume_session":
+        params.discard("session_id")  # positional, passed separately
     unknown = set(kwargs) - params
     if unknown:
-        raise TypeError(f"create_session() got unexpected options: {sorted(unknown)}")
+        raise TypeError(f"{method}() got unexpected options: {sorted(unknown)}")

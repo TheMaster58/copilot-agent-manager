@@ -34,6 +34,8 @@ class CamSettings(BaseSettings):
     cache_dir: str | None = Field(default=None, description="Materialised skills (default ~/.cache/cam)")
     max_sessions: int = Field(default=32, ge=1)
     run_timeout_s: float = Field(default=300.0, gt=0)
+    lease_s: float = Field(default=30.0, gt=0, description="pipeline run lease; renewed every third of it")
+    approval_poll_s: float = Field(default=2.0, gt=0, description="how often a busy run checks for decisions")
     pool_size: int = 5
     echo_sql: bool = False
 
