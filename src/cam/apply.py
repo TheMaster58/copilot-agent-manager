@@ -20,7 +20,7 @@ from cam.refs import check_label, parse_ref
 from cam.registry.tools import ToolRegistry
 from cam.services.skills import spec_from_dir
 from cam.settings import CamSettings
-from cam.specs import AgentSpec, ApplicationSpec, PromptSpec
+from cam.specs import AgentSpec, ApplicationSpec, PipelineSpec, PromptSpec
 
 
 class _Model(BaseModel):
@@ -81,6 +81,18 @@ class AgentEntry(AgentSpec):
         return AgentSpec.model_validate(self.model_dump(exclude={"labels"}))
 
 
+class PipelineEntry(PipelineSpec):
+    labels: list[str] = Field(default_factory=lambda: ["prod"])
+
+    @field_validator("labels")
+    @classmethod
+    def _check_labels(cls, v: list[str]) -> list[str]:
+        return _labels(v)
+
+    def spec(self) -> PipelineSpec:
+        return PipelineSpec.model_validate(self.model_dump(exclude={"labels"}))
+
+
 class CamFile(_Model):
     application: str
     display_name: str | None = None
@@ -89,6 +101,7 @@ class CamFile(_Model):
     prompts: list[PromptEntry] = Field(default_factory=list)
     skills: list[SkillEntry] = Field(default_factory=list)
     agents: list[AgentEntry] = Field(default_factory=list)
+    pipelines: list[PipelineEntry] = Field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,4 +226,13 @@ async def apply_definitions(
                         ae.name, label, version=published.version, actor=actor, reason="cam apply"
                     )
                     report.add("agent", ae.name, "label moved", published.version, label)
+
+        for pl in doc.pipelines:
+            await am.pipelines.save_draft(pl.spec())
+            pinfo = await am.pipelines.publish(pl.name)
+            report.add("pipeline", pl.name, "unchanged" if pinfo.reused else "new version", pinfo.version)
+            for label in pl.labels:
+                if label not in pinfo.labels:
+                    await am.pipelines.set_label(pl.name, label, version=pinfo.version, reason="cam apply")
+                    report.add("pipeline", pl.name, "label moved", pinfo.version, label)
     return report

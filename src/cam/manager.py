@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -18,7 +19,10 @@ from cam.errors import CamError, NotFoundError, SchemaOutOfDateError
 from cam.mcp.auth import McpAuthService
 from cam.mcp.discovery import Lister, McpDiscoveryService
 from cam.mcp.scoping import AppToolView, ToolScope
+from cam.pipeline.engine import PipelineEngine, PipelineResult
+from cam.pipeline.runs import PipelineRunInfo, PipelineRunService
 from cam.registry.tools import ToolRegistry, default_registry
+from cam.registry.transforms import TransformRegistry, default_transforms
 from cam.runtime.events import CamEvent, EventBus
 from cam.runtime.render import SkillMaterializer
 from cam.runtime.runner import AgentResult, AgentRunner
@@ -28,14 +32,15 @@ from cam.services.agents import AgentService
 from cam.services.applications import ApplicationService
 from cam.services.grants import GrantService, ServerGrantInfo
 from cam.services.mcp import McpService
+from cam.services.pipelines import PipelineService
 from cam.services.prompts import PromptService
 from cam.services.roles import RoleService
 from cam.services.runs import RunService
 from cam.services.skills import SkillService
 from cam.services.tools import ToolService
 from cam.settings import CamSettings
-from cam.specs import ApplicationSpec
-from cam.views import ApplicationInfo
+from cam.specs import ApplicationSpec, PipelineSpec
+from cam.views import ApplicationInfo, LabelMove, PipelineSummary, PipelineVersionInfo
 
 
 class McpReadFacade:
@@ -64,6 +69,61 @@ class McpReadFacade:
         return [t.name for t in await self.list_tools(server) if t.app_status == "allowed"]
 
 
+class PipelineFacade:
+    """Define, publish and run pipelines of agents. ``run`` executes inline in the caller's event loop."""
+
+    def __init__(self, manager: AgentManager, service: PipelineService, engine: PipelineEngine,
+                 runs: PipelineRunService) -> None:  # fmt: skip
+        self._am = manager
+        self._service = service
+        self._engine = engine
+        self.runs = runs
+
+    async def save_draft(self, spec: PipelineSpec) -> PipelineVersionInfo:
+        return await self._service.save_draft(spec, actor=self._am.actor)
+
+    async def publish(self, name: str, *, version: int | None = None, label: str | None = None,
+                      reason: str | None = None) -> PipelineVersionInfo:  # fmt: skip
+        return await self._service.publish(
+            name, version=version, label=label, actor=self._am.actor, reason=reason
+        )
+
+    async def apply(self, spec: PipelineSpec, *, label: str | None = "prod") -> PipelineVersionInfo:
+        """Save ``spec`` as a draft and publish it (reusing an identical version), moving ``label``."""
+        await self.save_draft(spec)
+        return await self.publish(spec.name, label=label)
+
+    async def set_label(
+        self, name: str, label: str, *, version: int, reason: str | None = None
+    ) -> PipelineVersionInfo:
+        return await self._service.set_label(
+            name, label, version=version, actor=self._am.actor, reason=reason
+        )
+
+    async def get(self, ref: str) -> PipelineVersionInfo:
+        return await self._service.get(ref)
+
+    async def versions(self, name: str) -> builtins.list[PipelineVersionInfo]:
+        return await self._service.versions(name)
+
+    async def list(self) -> builtins.list[PipelineSummary]:
+        return await self._service.list()
+
+    async def label_history(self, name: str) -> builtins.list[LabelMove]:
+        return await self._service.label_history(name)
+
+    async def run(self, ref: str, input: Any, *, tenant_id: str | None = None, correlation_id: str | None = None,
+                  raise_on_failure: bool = False) -> PipelineResult:  # fmt: skip
+        """Run a published pipeline to the end and return its result. Every step is recorded."""
+        return await self._engine.run(
+            ref, input, tenant_id=tenant_id, correlation_id=correlation_id, actor=self._am.actor,
+            raise_on_failure=raise_on_failure,
+        )  # fmt: skip
+
+    async def run_info(self, run_id: Any) -> PipelineRunInfo:
+        return await self.runs.get(run_id)
+
+
 class AgentManager:
     """Entry point bound to one application.
 
@@ -83,6 +143,7 @@ class AgentManager:
         key_provider: KeyProvider | None = None,
         mcp_lister: Lister | None = None,
         copilot_client_factory: Any = None,
+        transforms: TransformRegistry | None = None,
     ) -> None:
         app = application or settings.application
         if not app:
@@ -124,6 +185,14 @@ class AgentManager:
             self.db, app, registry=self.registry, clients=self.clients, auth=self._auth,
             skills=SkillMaterializer(self.db, settings.cache_dir), bus=self.events,
             default_timeout_s=settings.run_timeout_s,
+        )  # fmt: skip
+        self.transforms = transforms if transforms is not None else default_transforms
+        self.pipelines = PipelineFacade(
+            self,
+            PipelineService(self.db, app),
+            PipelineEngine(self.db, app, pipelines=PipelineService(self.db, app), runner=self._runner,
+                           transforms=self.transforms),
+            PipelineRunService(self.db, app),
         )  # fmt: skip
         self._application: ApplicationInfo | None = None
 

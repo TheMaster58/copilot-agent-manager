@@ -14,10 +14,13 @@ from cam.errors import (
     ValidationFailedError,
 )
 from cam.manager import AgentManager
+from cam.pipeline import PipelineResult, PipelineRunError, StepResult
 from cam.registry.tools import RegisteredTool, ToolContext, ToolRegistry, default_registry, tool
+from cam.registry.transforms import TransformContext, TransformRegistry, default_transforms, transform
 from cam.settings import CamSettings
+from cam.specs import PipelineSpec, RetrySpec, StepSpec
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "AgentManager",
@@ -32,13 +35,23 @@ __all__ = [
     "LocalKeyring",
     "NotAuthorizedError",
     "NotFoundError",
+    "PipelineResult",
+    "PipelineRunError",
+    "PipelineSpec",
     "RegisteredTool",
+    "RetrySpec",
     "SchemaOutOfDateError",
+    "StepResult",
+    "StepSpec",
     "ToolContext",
     "ToolRegistry",
+    "TransformContext",
+    "TransformRegistry",
     "ValidationFailedError",
     "__version__",
     "default_registry",
+    "default_transforms",
     "generate_key",
     "tool",
+    "transform",
 ]

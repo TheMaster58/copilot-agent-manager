@@ -461,7 +461,8 @@ class AgentRun(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     application_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"))
     agent_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_versions.id"))
-    step_run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    step_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("step_runs.id", ondelete="SET NULL"))
+    step_item: Mapped[int | None] = mapped_column(Integer)
     sdk_session_id: Mapped[str] = mapped_column(Text, unique=True)
     status: Mapped[str] = mapped_column(RUN_STATUS, server_default=text("'running'"))
     tenant_id: Mapped[str | None] = mapped_column(Text)
@@ -494,3 +495,108 @@ class RunEvent(Base):
     agent_name: Mapped[str | None] = mapped_column(Text)
     tool_call_id: Mapped[str | None] = mapped_column(Text)
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+STEP_TYPE = ENUM(
+    "agent", "parallel", "transform", "router", "approval", name="step_type", schema=SCHEMA, create_type=False
+)
+STEP_STATUS = ENUM(
+    "running", "waiting", "succeeded", "failed", "skipped", "cancelled",
+    name="step_status", schema=SCHEMA, create_type=False,
+)  # fmt: skip
+
+
+class Pipeline(Base):
+    __tablename__ = "pipelines"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    application_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PipelineVersion(Base):
+    __tablename__ = "pipeline_versions"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    pipeline_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipelines.id", ondelete="CASCADE"))
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(VERSION_STATUS, server_default=text("'draft'"))
+    description: Mapped[str | None] = mapped_column(Text)
+    input_schema: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    output_expr: Mapped[str | None] = mapped_column(Text)
+    max_concurrency: Mapped[int] = mapped_column(SmallInteger, server_default=text("4"))
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    change_note: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _now()
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    steps: Mapped[list[PipelineStep]] = relationship(
+        cascade="all, delete-orphan", lazy="selectin", order_by="PipelineStep.position"
+    )
+
+
+class PipelineStep(Base):
+    __tablename__ = "pipeline_steps"
+    pipeline_version_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("pipeline_versions.id", ondelete="CASCADE"), primary_key=True
+    )
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    position: Mapped[int] = mapped_column(SmallInteger)
+    type: Mapped[str] = mapped_column(STEP_TYPE)
+    agent_ref: Mapped[str | None] = mapped_column(Text)
+    entry_agent: Mapped[str | None] = mapped_column(Text)
+    input_template: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    vars: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'"))
+    output_schema: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    depends_on: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
+    when_expr: Mapped[str | None] = mapped_column(Text)
+    config: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    retry: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'"))
+    timeout_s: Mapped[int | None] = mapped_column(Integer)
+
+
+class PipelineLabel(Base):
+    __tablename__ = "pipeline_labels"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["pipeline_version_id", "pipeline_id"], ["pipeline_versions.id", "pipeline_versions.pipeline_id"]
+        ),
+    )
+    pipeline_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipelines.id"), primary_key=True)
+    label: Mapped[str] = mapped_column(Text, primary_key=True)
+    pipeline_version_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    updated_at: Mapped[datetime] = _now()
+
+
+class PipelineRun(Base):
+    __tablename__ = "pipeline_runs"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    application_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("applications.id", ondelete="CASCADE"))
+    pipeline_version_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipeline_versions.id"))
+    status: Mapped[str] = mapped_column(RUN_STATUS, server_default=text("'pending'"))
+    input: Mapped[Any] = mapped_column(JSONB)
+    output: Mapped[Any | None] = mapped_column(JSONB)
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    correlation_id: Mapped[str | None] = mapped_column(Text)
+    tenant_id: Mapped[str | None] = mapped_column(Text)
+    requested_by: Mapped[str | None] = mapped_column(Text)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = _now()
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StepRun(Base):
+    __tablename__ = "step_runs"
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    pipeline_run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("pipeline_runs.id", ondelete="CASCADE"))
+    step_key: Mapped[str] = mapped_column(Text)
+    attempt: Mapped[int] = mapped_column(SmallInteger, server_default=text("1"))
+    status: Mapped[str] = mapped_column(STEP_STATUS)
+    input: Mapped[Any | None] = mapped_column(JSONB)
+    output: Mapped[Any | None] = mapped_column(JSONB)
+    error: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    started_at: Mapped[datetime] = _now()
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

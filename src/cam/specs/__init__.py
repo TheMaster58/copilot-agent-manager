@@ -229,6 +229,157 @@ class AgentSpec(_Spec):
         return v
 
 
+_STEP_KEY = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def _schema_of(v: Any) -> Any:
+    """Accept a pydantic model class wherever a JSON Schema is expected."""
+    if isinstance(v, type) and issubclass(v, BaseModel):
+        return v.model_json_schema()
+    return v
+
+
+RetryKind = Literal["error", "timeout", "validation"]
+_RETRY_KINDS: tuple[RetryKind, ...] = ("error", "timeout", "validation")
+
+
+class RetrySpec(_Spec):
+    max_attempts: int = Field(default=1, ge=1, le=10)
+    backoff_s: float = Field(default=0.0, ge=0, le=3600, description="waits backoff_s * 2^(attempt-1)")
+    retry_on: list[RetryKind] = Field(default_factory=lambda: list(_RETRY_KINDS))
+
+
+class StepSpec(_Spec):
+    """One node of a pipeline.
+
+    * ``agent``: runs ``agent`` once with ``input_template`` rendered.
+    * ``parallel``: evaluates ``config.over`` to a list and runs ``agent`` once per item,
+      with the item bound to ``config.as`` (default ``item``) and its position to ``index``.
+      ``config.max_concurrency`` limits sessions; ``config.fail_fast`` (default true) cancels
+      the other items when one fails.
+    * ``transform``: calls the function registered as ``config.fn`` with ``@cam.transform``.
+
+    Templates and expressions are Jinja2 and see ``input``, ``steps.<key>.output`` and ``run``.
+    """
+
+    key: str
+    type: Literal["agent", "parallel", "transform"]
+    agent: str | None = Field(default=None, description="Agent ref for agent and parallel steps")
+    entry_agent: str | None = None
+    input_template: str = ""
+    vars: dict[str, str] = Field(
+        default_factory=dict,
+        description="prompt variable -> Jinja2 expression; a variable that evaluates to none keeps the prompt default",
+    )
+    output_schema: dict[str, Any] | None = None
+    depends_on: list[str] = Field(default_factory=list)
+    when: str | None = Field(default=None, description="Jinja2 expression; false skips the step")
+    config: dict[str, Any] = Field(default_factory=dict)
+    retry: RetrySpec = Field(default_factory=RetrySpec)
+    timeout_s: int | None = Field(default=None, gt=0)
+
+    @field_validator("output_schema", mode="before")
+    @classmethod
+    def _schema(cls, v: Any) -> Any:
+        return _schema_of(v)
+
+    @field_validator("key")
+    @classmethod
+    def _key(cls, v: str) -> str:
+        if not _STEP_KEY.match(v):
+            raise ValueError(
+                f"invalid step key {v!r}: use lowercase letters, digits and '_', starting with a letter"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _shape(self) -> StepSpec:
+        if self.type in ("agent", "parallel"):
+            if not self.agent:
+                raise ValueError(f"step {self.key!r}: a {self.type} step needs 'agent'")
+            parse_ref(self.agent)
+        elif self.agent:
+            raise ValueError(f"step {self.key!r}: only agent and parallel steps take 'agent'")
+        if self.type == "parallel":
+            if not isinstance(self.config.get("over"), str):
+                raise ValueError(
+                    f"step {self.key!r}: a parallel step needs config.over (a Jinja2 expression)"
+                )
+            unknown = set(self.config) - {"over", "as", "max_concurrency", "fail_fast"}
+        elif self.type == "transform":
+            if not isinstance(self.config.get("fn"), str):
+                raise ValueError(f"step {self.key!r}: a transform step needs config.fn")
+            unknown = set()  # the rest of config is passed to the function
+        else:
+            unknown = set(self.config)
+        if unknown:
+            raise ValueError(f"step {self.key!r}: unknown config keys {sorted(unknown)}")
+        if self.key in self.depends_on:
+            raise ValueError(f"step {self.key!r} depends on itself")
+        return self
+
+
+class PipelineSpec(_Spec):
+    name: str
+    description: str | None = None
+    input_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
+    output: str | None = Field(
+        default=None, description="Jinja2 expression for the run's output; default: outputs of the last steps"
+    )
+    max_concurrency: int = Field(default=4, ge=1, le=64)
+    steps: list[StepSpec] = Field(min_length=1)
+    change_note: str | None = None
+
+    @field_validator("input_schema", mode="before")
+    @classmethod
+    def _schema(cls, v: Any) -> Any:
+        return _schema_of(v)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        check_name("pipeline", v)
+        return v
+
+    @model_validator(mode="after")
+    def _graph(self) -> PipelineSpec:
+        keys = [st.key for st in self.steps]
+        dupes = sorted({k for k in keys if keys.count(k) > 1})
+        if dupes:
+            raise ValueError(f"duplicate step keys: {dupes}")
+        for st in self.steps:
+            missing = [d for d in st.depends_on if d not in keys]
+            if missing:
+                raise ValueError(f"step {st.key!r} depends on unknown steps {missing}")
+        cycle = find_cycle({st.key: st.depends_on for st in self.steps})
+        if cycle:
+            raise ValueError("steps form a cycle: " + " -> ".join(cycle))
+        return self
+
+
+def find_cycle(graph: dict[str, list[str]]) -> list[str] | None:
+    """A cycle in ``node -> dependencies``, as a path, or None."""
+    state: dict[str, int] = {}
+    stack: list[str] = []
+
+    def visit(n: str) -> list[str] | None:
+        state[n] = 1
+        stack.append(n)
+        for d in graph.get(n, []):
+            if state.get(d) == 1:
+                return [*stack[stack.index(d) :], d]
+            if d not in state and (found := visit(d)):
+                return found
+        stack.pop()
+        state[n] = 2
+        return None
+
+    for node in graph:
+        if node not in state and (found := visit(node)):
+            return found
+    return None
+
+
 def labels_validator(labels: list[str]) -> list[str]:
     for label in labels:
         check_label(label)
@@ -244,9 +395,12 @@ __all__ = [
     "McpBinding",
     "McpServerSpec",
     "PermissionPolicy",
+    "PipelineSpec",
     "PromptSpec",
+    "RetrySpec",
     "SessionOptions",
     "SkillSpec",
+    "StepSpec",
     "SubAgentRef",
     "ToolSpec",
 ]

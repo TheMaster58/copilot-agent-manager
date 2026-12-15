@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "copilot-agent-manager"
-version = "0.3.0"
+version = "0.4.0"
 description = "Manage Microsoft Copilot SDK agents, tools, MCP servers, skills and prompt versions in Postgres, and run them as pipelines."
 readme = "README.md"
 license = "MIT"
