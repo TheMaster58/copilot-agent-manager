@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "copilot-agent-manager"
-version = "0.5.0"
+version = "0.6.0"
 description = "Manage Microsoft Copilot SDK agents, tools, MCP servers, skills and prompt versions in Postgres, and run them as pipelines."
 readme = "README.md"
 license = "MIT"
@@ -35,8 +35,14 @@ dependencies = [
 
 [project.optional-dependencies]
 cli = ["typer>=0.12", "rich>=13.7"]
+telemetry = ["opentelemetry-api>=1.27"]
+aws = ["boto3>=1.34"]
+vault = ["hvac>=2.1"]
+azure = ["azure-keyvault-keys>=4.9", "azure-identity>=1.17"]
 dev = [
-  "copilot-agent-manager[cli]",
+  "copilot-agent-manager[cli,telemetry,aws,vault]",
+  "opentelemetry-sdk>=1.27",
+  "moto[kms]>=5",
   "pytest>=8.2",
   "pytest-asyncio>=0.23",
   "ruff>=0.6",
@@ -81,5 +87,5 @@ plugins = ["pydantic.mypy"]
 exclude = ["src/cam/db/migrations/"]
 
 [[tool.mypy.overrides]]
-module = ["asyncpg.*", "pgserver.*", "httpx2.*"]
+module = ["asyncpg.*", "pgserver.*", "httpx2.*", "boto3.*", "hvac.*", "azure.*", "opentelemetry.*"]
 ignore_missing_imports = true

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -23,6 +25,20 @@ class CamSettings(BaseSettings):
         default=None, description="Local keyring 'v2:<base64>,v1:<base64>', newest first"
     )
     secret_cache_ttl: float = 300.0
+    key_provider: Literal["local", "awskms", "azurekv", "vault"] = Field(
+        default="local", description="Where key-encryption keys live"
+    )
+    kms_key_id: str | None = Field(
+        default=None,
+        description="KMS key ids or Azure key URLs (newest first, comma separated), or the Vault key",
+    )
+    kms_region: str | None = Field(default=None, description="AWS region for KMS (default: the SDK's)")
+    fingerprint_key: SecretStr | None = Field(
+        default=None, description="32 random bytes, base64: keys fingerprints when a KMS holds the KEKs"
+    )
+    vault_addr: str | None = Field(default=None, description="Vault address for CAM_KEY_PROVIDER=vault")
+    vault_token: SecretStr | None = None
+    vault_mount: str = "transit"
     copilot_token: SecretStr | None = Field(
         default=None,
         description="Fine-grained PAT with Copilot Requests permission; falls back to $COPILOT_GITHUB_TOKEN",

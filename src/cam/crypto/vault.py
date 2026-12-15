@@ -25,6 +25,7 @@ from cam.db import models as m
 from cam.db.engine import Database
 from cam.errors import AlreadyExistsError, CamError, CredentialError, NotFoundError, ValidationFailedError
 from cam.hashing import canonical_json
+from cam.observability import METRICS
 from cam.specs import CredentialSpec
 
 OAUTH_KINDS = frozenset({"oauth2_client_credentials", "oauth2_refresh_token"})
@@ -98,7 +99,8 @@ class CredentialVault:
     def keys(self) -> KeyProvider:
         if self._keys is None:
             raise CredentialError(
-                "no key provider configured: set CAM_MASTER_KEYS (see 'cam secrets new-key') or pass key_provider="
+                "no key provider configured: set CAM_MASTER_KEYS (see 'cam secrets new-key'), choose a KMS with "
+                "CAM_KEY_PROVIDER, or pass key_provider="
             )
         return self._keys
 
@@ -193,6 +195,9 @@ class CredentialVault:
         Credentials whose data key cannot be unwrapped (for example, the old key is missing
         from the keyring) are skipped and listed in the report instead of stopping the run.
         """
+        refresh = getattr(self.keys, "refresh", None)
+        if refresh is not None:
+            await refresh()  # e.g. Vault: pick up a key version rotated since start
         target = to_kek_id or self.keys.current_kek_id
         moved = 0
         failed: dict[uuid.UUID, str] = {}
@@ -326,6 +331,7 @@ class CredentialVault:
                         credential_id=row.id, event="token_refreshed", detail={"expires_in": expires_in}
                     )
                 )
+                METRICS.add("cam_credential_refresh_total", outcome="ok")
                 return secret
         async with self._db.transaction() as s:
             s.add(
@@ -333,6 +339,7 @@ class CredentialVault:
                     credential_id=credential_id, event="refresh_failed", detail={"error": error}
                 )
             )
+        METRICS.add("cam_credential_refresh_total", outcome="error")
         raise CredentialError(f"token refresh failed: {error}")
 
     async def _token_request(self, row: m.Credential, secret: dict[str, Any]) -> dict[str, Any]:

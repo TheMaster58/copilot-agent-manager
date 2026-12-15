@@ -20,7 +20,7 @@ from cam.registry.transforms import TransformContext, TransformRegistry, default
 from cam.settings import CamSettings
 from cam.specs import PipelineSpec, RetrySpec, StepSpec
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "AgentManager",

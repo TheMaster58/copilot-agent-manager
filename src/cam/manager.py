@@ -12,7 +12,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from cam.crypto.keys import KeyProvider, LocalKeyring
+from cam.crypto.keys import KeyProvider
+from cam.crypto.kms import key_provider_from_settings
 from cam.crypto.vault import CredentialVault
 from cam.db import migrate
 from cam.db.engine import Database
@@ -29,10 +30,12 @@ from cam.runtime.events import CamEvent, EventBus
 from cam.runtime.render import SkillMaterializer
 from cam.runtime.runner import AgentResult, AgentRunner
 from cam.sdk.client import ClientManager
+from cam.sdk.copilot_auth import CopilotAuthService
 from cam.services.admin import AdminFacade
 from cam.services.agents import AgentService
 from cam.services.applications import ApplicationService
 from cam.services.grants import GrantService, ServerGrantInfo
+from cam.services.maintenance import MaintenanceService
 from cam.services.mcp import McpService
 from cam.services.pipelines import PipelineService
 from cam.services.prompts import PromptService
@@ -192,8 +195,8 @@ class AgentManager:
             if settings.admin_dsn
             else self.db
         )
-        if key_provider is None and settings.master_keys is not None:
-            key_provider = LocalKeyring.from_string(settings.master_keys.get_secret_value())
+        if key_provider is None:
+            key_provider = key_provider_from_settings(settings)
 
         self.applications = ApplicationService(self.db)
         self.prompts = PromptService(self.db, app)
@@ -217,8 +220,9 @@ class AgentManager:
         self._runner = AgentRunner(
             self.db, app, registry=self.registry, clients=self.clients, auth=self._auth,
             skills=SkillMaterializer(self.db, settings.cache_dir), bus=self.events,
-            default_timeout_s=settings.run_timeout_s,
+            default_timeout_s=settings.run_timeout_s, copilot=CopilotAuthService(self._admin_db, self.vault),
         )  # fmt: skip
+        self.maintenance = MaintenanceService(self._admin_db)
         self.transforms = transforms if transforms is not None else default_transforms
         self.pipelines = PipelineFacade(
             self,
@@ -271,6 +275,9 @@ class AgentManager:
         )
 
     async def start(self) -> None:
+        refresh = getattr(self.vault._keys, "refresh", None)
+        if refresh is not None:
+            await refresh()  # a KMS provider that must read its current key version first (Vault)
         head = migrate.head_revision()
         current = await migrate.current(self.settings.dsn)
         if current != head:
@@ -363,8 +370,10 @@ async def open_admin(
     if current != head:
         raise SchemaOutOfDateError(f"database is at revision {current!r}, this package needs {head!r}")
     db = Database(settings.admin_dsn or settings.dsn, pool_size=settings.pool_size, echo=settings.echo_sql)
-    if key_provider is None and settings.master_keys is not None:
-        key_provider = LocalKeyring.from_string(settings.master_keys.get_secret_value())
+    if key_provider is None:
+        key_provider = key_provider_from_settings(settings)
+    if hasattr(key_provider, "refresh"):
+        await key_provider.refresh()
     vault = CredentialVault(db, key_provider, cache_ttl_s=settings.secret_cache_ttl)
     auth = McpAuthService(db, vault)
     try:

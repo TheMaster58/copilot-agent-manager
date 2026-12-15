@@ -9,8 +9,8 @@ on:
       phase:
         description: Which phase to demo
         type: choice
-        options: ["5", "4", "3", "2", "1"]
-        default: "5"
+        options: ["6", "5", "4", "3", "2", "1"]
+        default: "6"
   pull_request:
 
 permissions:
@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3", "4", "5"]') }}
+        phase: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.phase) || '["1", "2", "3", "4", "5", "6"]') }}
     services:
       postgres:
         image: postgres:16
@@ -34,20 +34,31 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
+      vault:
+        image: hashicorp/vault:1.17
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: root
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        ports: ["8200:8200"]
+        options: --cap-add=IPC_LOCK
     env:
       CAM_DSN: postgresql://postgres:postgres@localhost:5432/postgres
       COLUMNS: "110"
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_TOKEN: root
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: uv venv && uv pip install -e ".[cli]" pytest
+      - run: uv venv && uv pip install -e ".[dev]"
+      - name: Wait for Vault
+        run: curl -sf --retry 20 --retry-delay 1 --retry-all-errors "$VAULT_ADDR/v1/sys/health" > /dev/null
       - name: Run the demo
         run: uv run python scripts/phase_demo.py --phase "${{ matrix.phase }}"
         env:
           # Only the newest phase (or the one picked by hand) talks to Copilot: a few premium requests per run.
-          COPILOT_GITHUB_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || matrix.phase == '5') && secrets.COPILOT_GITHUB_TOKEN || '' }}
+          COPILOT_GITHUB_TOKEN: ${{ (github.event_name == 'workflow_dispatch' || matrix.phase == '6') && secrets.COPILOT_GITHUB_TOKEN || '' }}
       - name: Try the CLI on the demo data (phase 1)
         if: always() && matrix.phase == '1'
         run: |
@@ -106,5 +117,16 @@ jobs:
             uv run cam pipelines run-show latest --app qa-durable
             uv run cam pipelines runs --app crash-demo-fan
             uv run cam pipelines run-show latest --app crash-demo-fan
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Try the CLI on the demo data (phase 6)
+        if: always() && matrix.phase == '6'
+        run: |
+          {
+            echo "### CLI output"
+            echo '```'
+            uv run cam db partitions
+            uv run cam db maintain --retention-days 30 --dry-run
+            uv run cam secrets copilot-list --actor platform-admin@demo
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
