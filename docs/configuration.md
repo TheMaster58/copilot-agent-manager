@@ -55,6 +55,11 @@ Install the matching extra: `[aws]` (boto3), `[azure]` (azure-keyvault-keys, azu
 `[vault]` (hvac). Azure uses `DefaultAzureCredential` (managed identity, environment or CLI login);
 AWS uses the standard credential chain.
 
+## Web backend
+
+`cam-server` reads the variables above plus `CAM_SERVER_*` (host, port, CORS origins, docs,
+request id header, readiness timeout). See [Web backend](server.md#run-it).
+
 ## Telemetry
 
 Install `[telemetry]` (the OpenTelemetry API) and configure the OpenTelemetry SDK in your process.

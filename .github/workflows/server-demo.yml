@@ -1,0 +1,91 @@
+name: Server demo
+
+# The web backend (cam-server) end to end. Run it from the Actions tab (Server demo -> Run
+# workflow), including from the GitHub mobile app; it also runs on every pull request.
+# Results appear on each run's Summary page. No Copilot calls, so it uses no premium requests.
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-demo-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  demo:
+    name: cam-server against Postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CAM_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv venv && uv pip install -e ".[server,cli]"
+      - name: Run the demo
+        run: uv run python scripts/server_demo.py
+      - name: OpenAPI document
+        if: always()
+        run: |
+          uv run cam-server openapi -o openapi.json
+          {
+            echo "### OpenAPI operations"
+            echo '```'
+            uv run python -c "import json; s=json.load(open('openapi.json')); [print(m.upper().ljust(7), p.ljust(18), o['operationId']) for p, i in s['paths'].items() for m, o in i.items()]"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openapi
+          path: openapi.json
+
+  compose:
+    name: Docker Compose stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start Postgres, migrations and the API
+        run: docker compose up --build --detach api
+      - name: Check the API
+        run: |
+          curl -sf --retry 60 --retry-delay 2 --retry-all-errors http://localhost:8000/readyz > readyz.json
+          curl -sf http://localhost:8000/api/v1/meta > meta.json
+          {
+            echo "## Docker Compose stack"
+            echo ""
+            echo "\`docker compose up\` built the image, migrated Postgres and started the API."
+            echo ""
+            echo "**GET /readyz**"
+            echo '```json'
+            cat readyz.json
+            echo ""
+            echo '```'
+            echo "**GET /api/v1/meta**"
+            echo '```json'
+            cat meta.json
+            echo ""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import json,sys; d=json.load(open('readyz.json')); sys.exit(0 if d['status']=='ready' else 1)"
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop
+        if: always()
+        run: docker compose down --volumes

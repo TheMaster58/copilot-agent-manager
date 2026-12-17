@@ -58,6 +58,11 @@ def _current_from_conn(conn: Connection) -> str | None:
     return ctx.get_current_revision()
 
 
+def current_revision(conn: Connection) -> str | None:
+    """Revision on an open (sync) connection; use with ``AsyncConnection.run_sync``."""
+    return _current_from_conn(conn)
+
+
 async def current(dsn: str) -> str | None:
     """Revision the database is at, or ``None`` when cam was never installed."""
     engine = create_async_engine(normalise_dsn(dsn))

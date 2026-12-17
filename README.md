@@ -32,6 +32,7 @@ without redeploying code.
 - [Operations](docs/operations.md): workers, scaling, retention, key rotation, KMS, telemetry, upgrades
 - [Security](docs/security.md): how secrets, permissions and tool access are protected
 - [Configuration](docs/configuration.md): every `CAM_*` setting
+- [Web backend](docs/server.md): `cam-server`, the FastAPI API for a web frontend (in progress)
 
 ## Install
 
@@ -40,6 +41,9 @@ pip install "copilot-agent-manager[cli] @ git+https://github.com/TheMaster58/cop
 export CAM_DSN="postgresql://user:password@localhost:5432/mydb"
 cam db upgrade
 ```
+
+For the web backend, add the `server` extra and run `cam-server api`, or start Postgres, migrations
+and the API together with `docker compose up --build` (see [Web backend](docs/server.md)).
 
 ## Quick start (YAML)
 
@@ -109,8 +113,16 @@ ruff check . && mypy src
 | 5 | Durability: workers, leases, crash recovery with `resume_session`, approvals, cancel | ✅ v0.5.0 |
 | 6 | Hardening: telemetry, KMS providers, tenant Copilot tokens, retention, load test | ✅ v0.6.0 |
 
+### Web backend
+
+| Phase | Scope | Status |
+| --- | --- | --- |
+| WB-1 | `cam-server` skeleton: app factory, probes, problem+json errors, OpenAPI contract, Docker Compose | ✅ |
+| WB-2 to WB-7 | Sign-in and roles, registry API, MCP API, runs with live events, remote runners and MCP gateway, hardening | planned |
+
 Each phase ships with a **Phase demo** workflow (Actions → Phase demo → Run workflow) that runs an
-end-to-end scenario and writes the results to the run summary.
+end-to-end scenario and writes the results to the run summary. The web backend has its own
+**Server demo** workflow.
 
 ## License
 
