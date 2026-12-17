@@ -1,0 +1,92 @@
+# CLI-0 spike: run the pinned GitHub Copilot CLI against tiny scenarios and keep its real output
+# as fixtures for the CLI backend. Pull requests run only the signed-out offline tier; the token
+# is used only when you start the workflow by hand with the core or all tier.
+name: CLI spike
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/cli-spike.yml"
+      - "scripts/cli_spike/**"
+  workflow_dispatch:
+    inputs:
+      cli_version:
+        description: "@github/copilot version to pin"
+        default: "1.0.128"
+        required: true
+      scenarios:
+        description: "offline = signed out, free; core = 9 prompt runs; all = 20 prompt runs (sub-agent runs can cost more than one request)"
+        type: choice
+        options: [offline, core, all]
+        default: offline
+      model:
+        description: "Model for prompt runs (empty = CLI default)"
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-spike-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  spike:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install the pinned Copilot CLI
+        env:
+          CLI_VERSION: ${{ inputs.cli_version || '1.0.128' }}
+        run: |
+          npm install -g "@github/copilot@$CLI_VERSION"
+          copilot --version
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the library (for the demo MCP server)
+        run: |
+          uv venv
+          uv pip install -e .
+
+      - name: Run the spike
+        env:
+          # Only the prompt tiers get the token; the offline tier runs signed out on purpose.
+          COPILOT_GITHUB_TOKEN: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.scenarios != 'offline'
+            && secrets.COPILOT_GITHUB_TOKEN || '' }}
+          COPILOT_AUTO_UPDATE: "false"
+          # Inputs go through env, never straight into the script text.
+          SPIKE_SCENARIOS: ${{ inputs.scenarios || 'offline' }}
+          SPIKE_MODEL: ${{ inputs.model }}
+        run: |
+          args=(--out spike-out --scenarios "$SPIKE_SCENARIOS")
+          if [ -n "$SPIKE_MODEL" ]; then args+=(--model "$SPIKE_MODEL"); fi
+          uv run python scripts/cli_spike/run_spike.py "${args[@]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f spike-out/summary.md ]; then cat spike-out/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload fixtures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-spike-${{ inputs.cli_version || '1.0.128' }}-${{ inputs.scenarios || 'offline' }}
+          # runs/ holds the raw per-run folders (homes, logs); only the redacted fixtures leave the runner.
+          path: |
+            spike-out/fixtures
+            spike-out/summary.md
+            spike-out/questions.json
+          if-no-files-found: error
+          retention-days: 30
