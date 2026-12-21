@@ -259,13 +259,21 @@ async def phase2(dsn: str, r: Report) -> None:
             "qa-pipeline", "issues", ceiling_mode="read_only", owner_can_bind_credentials=True
         )
         await am.admin.grant_role(owner_actor, "app_owner", "qa-pipeline")
-        r.p(f"Ceiling `read_only`; `{owner_actor}` owns qa-pipeline.")
+        # add_comment writes, so it is above the read_only ceiling: only an admin may allow it.
+        await am.admin.allow_tools("qa-pipeline", "issues", ["add_comment"], note="triager posts findings")
+        r.p(
+            f"Ceiling `read_only`; `{owner_actor}` owns qa-pipeline. The admin allows `add_comment` as an override."
+        )
 
     async with AgentManager(
         settings, application="qa-pipeline", actor=owner_actor, key_provider=keys, registry=ToolRegistry()
     ) as owner:
         await owner.admin.set_mode("qa-pipeline", "issues", "read_only")
-        await owner.admin.allow_tools("qa-pipeline", "issues", ["add_comment"], note="triager posts findings")
+        try:
+            await owner.admin.allow_tools("qa-pipeline", "issues", ["delete_issue"])
+            r.check("owner cannot allow a tool above the ceiling", False)
+        except NotAuthorizedError:
+            r.check("owner cannot allow a tool above the ceiling", True)
         await owner.admin.deny_tools("qa-pipeline", "issues", ["delete_issue"])
         try:
             await owner.admin.set_mode("qa-pipeline", "issues", "all")
@@ -281,7 +289,7 @@ async def phase2(dsn: str, r: Report) -> None:
         tools = await owner.mcp.list_tools("issues")
         r.table(
             ["tool", "read-only", "destructive", "qa-pipeline status"],
-            [[t.name, t.read_only, t.destructive, t.app_status] for t in tools],
+            [[t.name, t.read_only, t.destructive, t.status_text] for t in tools],
         )
         r.check(
             "statuses match the grant",

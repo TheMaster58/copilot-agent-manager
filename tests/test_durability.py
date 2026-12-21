@@ -231,6 +231,11 @@ async def test_cancel_running_and_queued_runs(am: AgentManager, tmp_path: Path) 
 PUBLISHED: list[str] = []
 
 
+@transform("durability_echo")
+def durability_echo(ctx: TransformContext) -> dict[str, Any]:
+    return {"echo": ctx.input["what"]}
+
+
 @transform("durability_publish")
 def durability_publish(ctx: TransformContext) -> dict[str, Any]:
     PUBLISHED.append(ctx.input["what"])
@@ -420,3 +425,35 @@ async def test_oauth_refresh_under_load_happens_once(admin_am: AgentManager, key
 def test_crash_pipeline_is_valid() -> None:
     assert [s.key for s in PIPELINE.steps] == ["first", "slow", "fan", "collect"]
     assert AgentSpec and PromptSpec  # imported for the helper's setup
+
+
+async def test_a_worker_leaves_runs_it_cannot_handle_to_one_that_can(
+    am: AgentManager, tmp_path: Path
+) -> None:
+    from cam import TransformRegistry, TransformsMissingError
+
+    await am.pipelines.apply(
+        PipelineSpec(
+            name="needs-fn", steps=[StepSpec(key="a", type="transform", config={"fn": "durability_echo"})]
+        )
+    )
+    run_id = await am.pipelines.start("needs-fn", {"what": "x"})
+
+    # A process that did not import the transform: its worker does not touch the run.
+    am.pipelines._engine._transforms = TransformRegistry()
+    without = am.pipelines.worker(poll_s=0.05, listen=False)
+    assert await without.run(until_idle=True) == 0
+    row = await run_row(am, run_id)
+    assert row.status == "pending" and row.claims == 0
+    with pytest.raises(TransformsMissingError, match="durability_echo"):
+        await am.pipelines.execute(run_id)
+    assert (await run_row(am, run_id)).claims == 0  # refusing is not counted as a crash
+
+    # A process that has it runs it, once.
+    from cam.registry.transforms import default_transforms
+
+    am.pipelines._engine._transforms = default_transforms
+    with_fn = am.pipelines.worker(poll_s=0.05, listen=False)
+    assert await with_fn.run(until_idle=True) == 1
+    row = await run_row(am, run_id)
+    assert row.status == "succeeded" and row.claims == 1

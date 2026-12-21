@@ -16,6 +16,7 @@ from cam.db.engine import Database
 from cam.errors import DiscoveryError, NotFoundError
 from cam.hashing import content_hash
 from cam.mcp.auth import Injected, McpAuthService
+from cam.services.grants import GrantService
 
 MAX_PAGES = 50
 
@@ -226,6 +227,10 @@ class McpDiscoveryService:
                     row.status, row.removed_at = "removed", now
                     removed.append(name)
             server.last_discovered_at, server.last_discovery_error = now, None
+            await s.flush()
+            # Applications on `new_tools: auto` accept new tools as first seen; changed ones keep the
+            # schema approved before, so they are held until someone approves the change.
+            await GrantService.seed_reviews(s, server_id, by="auto: first seen")
             s.add(
                 m.McpDiscoveryRun(
                     mcp_server_id=server_id, auth_id=injected.auth_id, status="succeeded", added=sorted(added),

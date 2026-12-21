@@ -1,5 +1,10 @@
 # Copilot CLI compatibility notes (CLI-0)
 
+> **Planning notes, not a feature.** These are research notes for a possible future backend that
+> would drive the GitHub Copilot CLI instead of the Copilot SDK. Nothing described here is part of
+> the library today; cam runs agents through the Copilot SDK only. The open questions below are
+> still unanswered.
+
 Pinned version: **@github/copilot 1.0.128** (latest on npm on 2026-12-17).
 
 These notes come in two parts. "Checked" items were read from the 1.0.128 CLI's own `--help` and

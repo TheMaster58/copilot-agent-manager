@@ -63,6 +63,10 @@ class RunBusyError(CamError):
     """The run is being executed elsewhere, or is waiting for an approval."""
 
 
+class TransformsMissingError(CamError):
+    """The run needs transforms that are not registered in this process."""
+
+
 class LeaseLostError(CamError):
     """Another executor took the run over (this one stopped renewing its lease in time)."""
 
@@ -282,13 +286,29 @@ class PipelineEngine:
             "wake_at": None,
         }
 
+    def _runnable_here(self) -> Any:
+        """Runs whose transform steps are all registered in this process; others are left to workers that have them."""
+        needs_missing = (
+            select(m.PipelineStep.key)
+            .where(
+                m.PipelineStep.pipeline_version_id == m.PipelineRun.pipeline_version_id,
+                m.PipelineStep.type == "transform",
+                m.PipelineStep.config["fn"].astext.not_in(self._transforms.keys()),
+            )
+            .exists()
+        )
+        return ~needs_missing
+
     async def claim_next(self, owner: str) -> uuid.UUID | None:
-        """Take the oldest claimable run of this application (``FOR UPDATE SKIP LOCKED``)."""
+        """Take the oldest claimable run of this application (``FOR UPDATE SKIP LOCKED``).
+
+        Runs that need a transform this process has not registered are skipped, not claimed.
+        """
         async with self._db.transaction() as s:
             app_id = await application_id(s, self._app)
             pick = (
                 select(m.PipelineRun.id)
-                .where(m.PipelineRun.application_id == app_id, self._claimable())
+                .where(m.PipelineRun.application_id == app_id, self._claimable(), self._runnable_here())
                 .order_by(m.PipelineRun.created_at)
                 .limit(1)
                 .with_for_update(skip_locked=True)
@@ -331,6 +351,13 @@ class PipelineEngine:
         waiting for a decision, raises :class:`RunBusyError`.
         """
         owner = owner or default_owner()
+        if not claimed:
+            missing = await self._missing_transforms(run_id)
+            if missing:
+                raise TransformsMissingError(
+                    f"pipeline run {run_id} needs transforms {missing} that are not registered in this process; "
+                    "import the module that registers them (cam worker --import MODULE)"
+                )
         if not claimed and not await self._claim(run_id, owner):
             result = await self.result(run_id)
             if result.status in FINISHED:
@@ -928,12 +955,21 @@ class PipelineEngine:
         needed = {d for st in steps for d in st.depends_on}
         return {st.key: run.outputs.get(st.key) for st in steps if st.key not in needed}
 
+    async def _missing_transforms(self, run_id: uuid.UUID) -> list[str]:
+        async with self._db.transaction() as s:
+            row = await s.get(m.PipelineRun, run_id)
+            if row is None:
+                raise NotFoundError("pipeline run", str(run_id))
+            pv = await s.get_one(m.PipelineVersion, row.pipeline_version_id)
+            fns = {st.config.get("fn") for st in pv.steps if st.type == "transform"}
+        return sorted(str(f) for f in fns - set(self._transforms.keys()))
+
     def _check_transforms(self, steps: list[_Step]) -> None:
         missing = sorted(
             {st.config["fn"] for st in steps if st.type == "transform"} - set(self._transforms.keys())
         )
         if missing:
-            raise CamError(f"transforms not registered in this process: {missing}")
+            raise TransformsMissingError(f"transforms not registered in this process: {missing}")
 
     async def _steps_of(self, ref: str) -> list[_Step]:
         async with self._db.transaction() as s:

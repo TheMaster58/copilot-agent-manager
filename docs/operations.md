@@ -2,7 +2,7 @@
 
 ## Deploying
 
-1. Create a Postgres 15+ database (16 is tested). cam keeps everything in the `agent_manager` schema
+1. Create a Postgres 15+ database (CI tests 15 and 16). cam keeps everything in the `agent_manager` schema
    and its own Alembic version table, so it can share a database with your application.
 2. Run `cam db upgrade` from your deploy pipeline (or set `CAM_AUTO_MIGRATE=true`). A minor release
    may add migrations; a major release may change the schema incompatibly.
@@ -14,7 +14,9 @@ cam worker --app qa-pipeline --concurrency 8 --import my_project.cam_setup
 ```
 
 `--import` loads a module that registers your custom tools (`@cam.tool`) and transforms
-(`@cam.transform`); a worker refuses runs whose transforms it does not have.
+(`@cam.transform`). A worker only claims runs whose transforms it has registered, and leaves the
+others for a worker that has them. Executing such a run directly (`am.pipelines.execute`) raises
+`TransformsMissingError` without counting it as a crash.
 
 ## Scaling
 

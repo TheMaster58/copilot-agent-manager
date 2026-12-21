@@ -341,6 +341,7 @@ class ApplicationMcpServer(Base):
     ceiling_mode: Mapped[str] = mapped_column(GRANT_MODE, server_default=text("'explicit'"))
     owner_can_bind_credentials: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    new_tools: Mapped[str] = mapped_column(Text, server_default=text("'auto'"))
     made_available_by: Mapped[str | None] = mapped_column(Text)
     granted_at: Mapped[datetime] = _now()
 
@@ -358,10 +359,29 @@ class ApplicationMcpTool(Base):
     mcp_server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     tool_name: Mapped[str] = mapped_column(Text, primary_key=True)
     allowed: Mapped[bool] = mapped_column(Boolean)
-    approved_schema_hash: Mapped[str | None] = mapped_column(String(64))
+    set_by_admin: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     note: Mapped[str | None] = mapped_column(Text)
     granted_by: Mapped[str | None] = mapped_column(Text)
     granted_at: Mapped[datetime] = _now()
+
+
+class ApplicationToolReview(Base):
+    """The schema an application approved for a tool; a tool whose schema differs is held."""
+
+    __tablename__ = "application_tool_reviews"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["application_id", "mcp_server_id"],
+            ["application_mcp_servers.application_id", "application_mcp_servers.mcp_server_id"],
+            ondelete="CASCADE",
+        ),
+    )
+    application_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    mcp_server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    tool_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    approved_schema_hash: Mapped[str] = mapped_column(String(64))
+    approved_by: Mapped[str | None] = mapped_column(Text)
+    approved_at: Mapped[datetime] = _now()
 
 
 class GrantHistory(Base):

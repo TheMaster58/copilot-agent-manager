@@ -22,12 +22,19 @@ setting is listed in [configuration](configuration.md).
   catalog with added, removed and changed tools (`cam mcp discover`, `cam mcp sync`).
 - **Three layers of limits**: the server catalog → what each **application** may use (grant mode
   `explicit` / `read_only` / `all`, plus allow and deny rules) → what each **agent** pins at publish.
-  A tool whose schema changes after approval is blocked until someone re-approves it.
+- **Review**: a tool whose schema changes after approval is held until someone approves it again
+  (`cam apps approve`), however it was enabled. With `new_tools: review` (`cam apps new-tools APP
+  SERVER review`, or `--new-tools review` on `make-available`), newly discovered tools are held
+  too; the default, `auto`, enables them if the mode allows.
 - **Encrypted credentials in Postgres**: AES-256-GCM with a fresh data key per write, wrapped by a
   master key that never enters the database (`CAM_MASTER_KEYS`). Bearer, API key, basic, env and
   OAuth (client credentials, refresh token with automatic renewal). Rotation and master-key rekeying.
 - **Roles**: platform admins manage servers and set a ceiling per application; application owners
-  manage their own app's tools and credentials within it.
+  manage their own app's tools and credentials within it. Under a `read_only` ceiling an owner may
+  only allow read-only tools; under `explicit`, only a platform admin chooses which tools are
+  allowed, and the owner may deny them. An allow by a platform admin above the ceiling is an
+  override and is shown as one. If the ceiling is lowered, or a tool stops being read-only, owner
+  allows above it stop working.
 
 ```bash
 cam secrets new-key                          # put the output in CAM_MASTER_KEYS (not in Git)
@@ -42,6 +49,12 @@ cam apps mode qa-pipeline issues read_only
 cam apps allow qa-pipeline issues add_comment
 cam mcp tools issues --app qa-pipeline       # every tool, with the app's status and the agents using it
 ```
+
+Here the admin allows `add_comment`, which is not read-only, so `cam mcp tools` lists it as
+`allowed (admin override)`. Other statuses are `allowed`, `not_allowed`, `denied`,
+`above_ceiling` (an owner allow that the ceiling no longer covers) and `needs_review (new)` or
+`needs_review (changed)`. `cam apps grants qa-pipeline` shows each server's mode, ceiling and
+new-tools setting with its allow and deny rules, and which rules an admin set.
 
 ## Running agents
 

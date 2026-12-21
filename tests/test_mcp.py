@@ -271,7 +271,11 @@ async def test_roles_owner_within_ceiling(admin_am: AgentManager, dsn: str, keys
         registry=ToolRegistry(),
     ) as am:
         await am.admin.set_mode(am.application_name, server, "read_only")
-        await am.admin.allow_tools(am.application_name, server, ["add_comment"])
+        await am.admin.allow_tools(
+            am.application_name, server, ["get_issue"]
+        )  # read-only: within the ceiling
+        with pytest.raises(NotAuthorizedError, match="ceiling"):  # not read-only: above it
+            await am.admin.allow_tools(am.application_name, server, ["add_comment"])
         with pytest.raises(ValidationFailedError, match="ceiling"):
             await am.admin.set_mode(am.application_name, server, "all")
         with pytest.raises(NotAuthorizedError):

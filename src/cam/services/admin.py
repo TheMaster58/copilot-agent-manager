@@ -22,7 +22,7 @@ from cam.mcp.auth import AuthBindingInfo, McpAuthService
 from cam.mcp.discovery import DiscoveryReport, McpDiscoveryService
 from cam.sdk.copilot_auth import CopilotAuthService, CopilotBindingInfo
 from cam.services._common import application_id
-from cam.services.grants import GrantService, Mode, ServerGrantInfo
+from cam.services.grants import GrantService, Mode, NewTools, ServerGrantInfo
 from cam.services.mcp import McpServerInfo, McpService
 from cam.services.roles import Principal, RoleService
 from cam.specs import AppMcpGrant, CredentialSpec, McpAuthBinding, McpServerSpec
@@ -152,13 +152,24 @@ class AdminFacade:
         ceiling_mode: Mode = "explicit",
         mode: Mode = "explicit",
         owner_can_bind_credentials: bool = False,
+        new_tools: NewTools = "auto",
     ) -> None:
+        """Let ``application`` use ``server``. Owners then choose tools within ``ceiling_mode``:
+        ``all`` any tool, ``read_only`` read-only tools, ``explicit`` only tools an admin allows."""
         await self._require_admin("make MCP servers available to applications")
         app_id, server_id = await self._ids(application, server)
         await self._grants.make_available(
             app_id, server_id, ceiling_mode=ceiling_mode, mode=mode,
-            owner_can_bind_credentials=owner_can_bind_credentials, actor=self.actor,
+            owner_can_bind_credentials=owner_can_bind_credentials, new_tools=new_tools, actor=self.actor,
         )  # fmt: skip
+
+    async def set_new_tools(self, application: str, server: str, value: NewTools) -> None:
+        """``review``: hold every newly discovered tool until approved; ``auto``: let the mode decide."""
+        p, _ = await self._require_app(application, "change how new tools are handled", server)
+        app_id, server_id = await self._ids(application, server)
+        await self._grants.set_new_tools(
+            app_id, server_id, value, by_admin=p.platform_admin, actor=self.actor
+        )
 
     async def revoke_server(self, application: str, server: str) -> None:
         await self._require_admin("remove an MCP server from an application")
@@ -173,26 +184,31 @@ class AdminFacade:
     async def allow_tools(
         self, application: str, server: str, tools: list[str], *, note: str | None = None
     ) -> None:
-        await self._require_app(application, "allow tools", server)
+        p, _ = await self._require_app(application, "allow tools", server)
         app_id, server_id = await self._ids(application, server)
-        await self._grants.set_tools(app_id, server_id, tools, allowed=True, note=note, actor=self.actor)
+        await self._grants.set_tools(
+            app_id, server_id, tools, allowed=True, by_admin=p.platform_admin, note=note, actor=self.actor
+        )
 
     async def deny_tools(
         self, application: str, server: str, tools: list[str], *, note: str | None = None
     ) -> None:
-        await self._require_app(application, "deny tools", server)
+        p, _ = await self._require_app(application, "deny tools", server)
         app_id, server_id = await self._ids(application, server)
-        await self._grants.set_tools(app_id, server_id, tools, allowed=False, note=note, actor=self.actor)
+        await self._grants.set_tools(
+            app_id, server_id, tools, allowed=False, by_admin=p.platform_admin, note=note, actor=self.actor
+        )
 
     async def approve_schema(self, application: str, server: str, tools: list[str]) -> None:
-        await self._require_app(application, "re-approve changed tools", server)
+        """Approve tools as they are now (new tools under ``new_tools: review``, or changed schemas)."""
+        await self._require_app(application, "approve tools", server)
         app_id, server_id = await self._ids(application, server)
         await self._grants.approve_schema(app_id, server_id, tools, actor=self.actor)
 
     async def clear_tools(self, application: str, server: str, tools: list[str]) -> None:
-        await self._require_app(application, "clear tool rules", server)
+        p, _ = await self._require_app(application, "clear tool rules", server)
         app_id, server_id = await self._ids(application, server)
-        await self._grants.clear_tools(app_id, server_id, tools, actor=self.actor)
+        await self._grants.clear_tools(app_id, server_id, tools, by_admin=p.platform_admin, actor=self.actor)
 
     async def grant(self, application: str, grant: AppMcpGrant) -> None:
         """Convenience: set the mode, then allow and deny tools, in one call."""

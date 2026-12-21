@@ -533,7 +533,7 @@ def mcp_tools(
         return "yes" if v else ("no" if v is False else "?")
 
     _table("MCP tools", ["server", "tool", "read-only", "destructive", "app status", "used by"],
-           [[t.server, t.name, flag(t.read_only), flag(t.destructive), t.app_status, ", ".join(t.used_by)]
+           [[t.server, t.name, flag(t.read_only), flag(t.destructive), t.status_text, ", ".join(t.used_by)]
             for t in _run(go)])  # fmt: skip
 
 
@@ -771,9 +771,15 @@ def _read_secret(kind: str, fields: list[str] | None, stdin_json: bool) -> dict[
 def apps_make_available(
     application: str,
     server: str,
-    ceiling: Annotated[str, typer.Option(help="highest mode the app owner may choose")] = "explicit",
+    ceiling: Annotated[
+        str, typer.Option(help="what the owner may enable: all, read_only (read-only tools), explicit (none)")
+    ] = "explicit",
     mode: str = "explicit",
     owner_can_bind: Annotated[bool, typer.Option(help="app owners may bind their own credentials")] = False,
+    new_tools: Annotated[
+        str,
+        typer.Option(help="auto: the mode decides for new tools; review: hold every new tool for approval"),
+    ] = "auto",
     dsn: DsnOpt = None,
     actor: ActorOpt = None,
 ) -> None:
@@ -782,10 +788,29 @@ def apps_make_available(
     async def go() -> None:
         async with _admin(dsn, actor) as admin:
             await admin.make_available(application, server, ceiling_mode=ceiling, mode=mode,  # type: ignore[arg-type]
-                                       owner_can_bind_credentials=owner_can_bind)  # fmt: skip
+                                       owner_can_bind_credentials=owner_can_bind,
+                                       new_tools=new_tools)  # type: ignore[arg-type]  # fmt: skip
 
     _run(go)
-    console.print(f"{server} is available to {application} (mode {mode}, ceiling {ceiling})")
+    console.print(
+        f"{server} is available to {application} (mode {mode}, ceiling {ceiling}, new tools {new_tools})"
+    )
+
+
+@apps_app.command("new-tools")
+def apps_new_tools(
+    application: str, server: str, value: str, dsn: DsnOpt = None, actor: ActorOpt = None
+) -> None:
+    """review: hold every newly discovered tool until approved; auto: let the mode decide (admin only to loosen)."""
+    if value not in ("auto", "review"):
+        raise typer.BadParameter("use auto or review")
+
+    async def go() -> None:
+        async with _admin(dsn, actor) as admin:
+            await admin.set_new_tools(application, server, value)  # type: ignore[arg-type]
+
+    _run(go)
+    console.print(f"{application} / {server}: new tools {value}")
 
 
 @apps_app.command("mode")
@@ -822,7 +847,7 @@ def _tool_cmd(verb: str) -> Callable[..., None]:
     cmd.__doc__ = {
         "allow": "Allow tools (records the schema you approved).",
         "deny": "Deny tools, whatever the mode says.",
-        "approve": "Re-approve tools whose schema changed.",
+        "approve": "Approve tools as they are now: new tools held for review, or changed schemas.",
         "clear": "Remove allow/deny rules so the mode decides.",
     }[verb]
     return cmd
@@ -838,9 +863,10 @@ def apps_grants(application: str, dsn: DsnOpt = None, actor: ActorOpt = None) ->
         async with _admin(dsn, actor) as admin:
             return await admin.grants(application)
 
-    _table(f"{application}: MCP grants", ["server", "mode", "ceiling", "owner binds creds", "allowed", "denied"],
-           [[g.server, g.mode, g.ceiling_mode, g.owner_can_bind_credentials, ", ".join(g.allowed),
-             ", ".join(g.denied)] for g in _run(go)])  # fmt: skip
+    _table(f"{application}: MCP grants",
+           ["server", "mode", "ceiling", "new tools", "owner binds creds", "allowed", "denied", "admin rules"],
+           [[g.server, g.mode, g.ceiling_mode, g.new_tools, g.owner_can_bind_credentials, ", ".join(g.allowed),
+             ", ".join(g.denied), ", ".join(g.admin_rules)] for g in _run(go)])  # fmt: skip
 
 
 @apps_app.command("grant-history")

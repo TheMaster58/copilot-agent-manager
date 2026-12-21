@@ -7,6 +7,7 @@ from cam.pipeline.engine import (
     PipelineRunError,
     RunBusyError,
     StepResult,
+    TransformsMissingError,
 )
 from cam.pipeline.runs import PipelineRunInfo, PipelineRunService, StepRunInfo
 from cam.pipeline.worker import Worker
@@ -21,5 +22,6 @@ __all__ = [
     "RunBusyError",
     "StepResult",
     "StepRunInfo",
+    "TransformsMissingError",
     "Worker",
 ]

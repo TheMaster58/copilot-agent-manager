@@ -12,7 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cam.db.engine import Database
 
-AppStatus = Literal["allowed", "denied", "not_allowed", "needs_review", "not_granted", "removed"]
+AppStatus = Literal[
+    "allowed", "denied", "not_allowed", "needs_review", "above_ceiling", "not_granted", "removed"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +29,18 @@ class AppToolView:
     used_by: tuple[str, ...]
     first_seen_at: datetime
     last_seen_at: datetime
+    review_reason: str | None = None
+    """For ``needs_review``: ``new`` (never approved) or ``changed`` (schema differs from the approved one)."""
+    admin_override: bool = False
+    """Allowed by a platform admin although it is above the application's ceiling."""
+
+    @property
+    def status_text(self) -> str:
+        if self.app_status == "needs_review" and self.review_reason:
+            return f"needs_review ({self.review_reason})"
+        if self.app_status == "allowed" and self.admin_override:
+            return "allowed (admin override)"
+        return self.app_status
 
     @property
     def sdk_name(self) -> str:
@@ -38,7 +52,7 @@ _TOOLS_SQL = text(
     SELECT s.name AS server, t.name AS tool, t.description, t.annotations, t.status AS tool_status,
            t.first_seen_at, t.last_seen_at,
            g.mcp_server_id IS NOT NULL AS granted,
-           v.allowed, v.needs_review, v.explicit_allowed,
+           v.allowed, v.needs_review, v.explicit_allowed, v.above_ceiling, v.admin_override, v.review_reason,
            COALESCE((
              SELECT array_agg(DISTINCT ag.name ORDER BY ag.name)
                FROM agent_version_mcp_tools amt
@@ -64,6 +78,8 @@ def _status(r: Row[tuple[object, ...]]) -> AppStatus:
         return "not_granted"
     if r.explicit_allowed is False:
         return "denied"
+    if r.above_ceiling:
+        return "above_ceiling"
     if r.needs_review:
         return "needs_review"
     return "allowed" if r.allowed else "not_allowed"
@@ -92,6 +108,8 @@ class ToolScope:
                     used_by=tuple(r.used_by),
                     first_seen_at=r.first_seen_at,
                     last_seen_at=r.last_seen_at,
+                    review_reason=r.review_reason if r.needs_review else None,
+                    admin_override=bool(r.admin_override),
                 )
                 for r in rows
             ]
@@ -105,7 +123,7 @@ class ToolScope:
             text(
                 """
                 SELECT t.name, t.status AS tool_status, v.allowed, v.needs_review, v.explicit_allowed,
-                       g.mcp_server_id IS NOT NULL AS granted
+                       v.above_ceiling, g.mcp_server_id IS NOT NULL AS granted
                   FROM mcp_server_tools t
                   LEFT JOIN application_mcp_servers g
                          ON g.mcp_server_id = t.mcp_server_id AND g.application_id = :app

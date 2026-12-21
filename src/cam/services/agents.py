@@ -557,7 +557,8 @@ class AgentService:
                         "not_granted": "the server is not available to this application",
                         "denied": "the application denies it",
                         "not_allowed": "the application has not allowed it",
-                        "needs_review": "its schema changed since it was approved; re-approve it",
+                        "needs_review": "it is new or its schema changed since it was approved; approve it",
+                        "above_ceiling": "it is above the ceiling a platform admin set for this application",
                     }.get(status, status)
                     problems.append(f"MCP tool {b.server.name}-{t.tool_name}: {status} ({hint})")
             if b.server.requires_auth:

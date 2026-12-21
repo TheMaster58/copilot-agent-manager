@@ -28,16 +28,21 @@ jobs:
       - run: uv run mypy src
 
   test:
-    name: Tests (Python ${{ matrix.python }}, Postgres 16)
+    name: Tests (Python ${{ matrix.python }}, Postgres ${{ matrix.postgres }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.12", "3.13"]
+        postgres: ["16"]
+        include:
+          # The oldest supported Postgres (0002 uses UNIQUE NULLS NOT DISTINCT, new in 15).
+          - python: "3.12"
+            postgres: "15"
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: postgres
         ports: ["5432:5432"]

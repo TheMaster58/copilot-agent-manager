@@ -14,13 +14,21 @@ from cam.errors import (
     ValidationFailedError,
 )
 from cam.manager import AgentManager
-from cam.pipeline import LeaseLostError, PipelineResult, PipelineRunError, RunBusyError, StepResult, Worker
+from cam.pipeline import (
+    LeaseLostError,
+    PipelineResult,
+    PipelineRunError,
+    RunBusyError,
+    StepResult,
+    TransformsMissingError,
+    Worker,
+)
 from cam.registry.tools import RegisteredTool, ToolContext, ToolRegistry, default_registry, tool
 from cam.registry.transforms import TransformContext, TransformRegistry, default_transforms, transform
 from cam.settings import CamSettings
 from cam.specs import PipelineSpec, RetrySpec, StepSpec
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = [
     "AgentManager",
@@ -49,6 +57,7 @@ __all__ = [
     "ToolRegistry",
     "TransformContext",
     "TransformRegistry",
+    "TransformsMissingError",
     "ValidationFailedError",
     "Worker",
     "__version__",
