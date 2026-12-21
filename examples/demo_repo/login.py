@@ -1,4 +1,4 @@
-"""Tiny login module the Phase 3 demo's code-reader sub-agent reads."""
+"""Tiny sample module that the demo code-reader agent reads."""
 
 MIN_PASSWORD_LENGTH = 8
 

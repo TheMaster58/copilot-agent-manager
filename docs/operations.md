@@ -10,7 +10,7 @@
 4. Run your application. For queued pipeline runs, run one or more workers:
 
 ```bash
-cam worker --app qa-pipeline --concurrency 8 --import my_project.cam_setup
+cam worker --app my-app --concurrency 8 --import my_project.cam_setup
 ```
 
 `--import` loads a module that registers your custom tools (`@cam.tool`) and transforms
@@ -45,10 +45,10 @@ Every execution of a pipeline run holds a lease (`CAM_LEASE_S`, default 30 s, re
 ## Approvals and cancellation
 
 ```bash
-cam pipelines run-show <run-id> --app qa-pipeline           # shows what an approval step asks
+cam pipelines run-show <run-id> --app my-app           # shows what an approval step asks
 cam pipelines approve <run-id> review --actor lead@example.com --note "ship it"
 cam pipelines reject <run-id> review --actor lead@example.com --note "wrong file"
-cam pipelines cancel <run-id> --app qa-pipeline --actor ops@example.com
+cam pipelines cancel <run-id> --app my-app --actor ops@example.com
 ```
 
 A run waiting for approval holds no lease and no worker. Once decided, it is queued again.

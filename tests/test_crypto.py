@@ -64,7 +64,7 @@ def test_keyring_parsing_and_fingerprints() -> None:
 
 
 def test_bundle_never_shows_values() -> None:
-    bundle = SecretBundle("jira", "bearer", {"token": "super-secret-token"}, {})
+    bundle = SecretBundle("issues", "bearer", {"token": "super-secret-token"}, {})
     assert "super-secret" not in repr(bundle) and "super-secret" not in str(bundle)
     assert bundle["token"] == "super-secret-token"
 

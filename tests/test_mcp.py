@@ -164,7 +164,7 @@ async def test_grant_modes_statuses_and_schema_review(admin_am: AgentManager) ->
 
 async def _agent(am: AgentManager, name: str, binding: McpBinding) -> AgentSpec:
     if "planner" not in await am.prompts.list():
-        await am.prompts.create(PromptSpec(name="planner", template="Plan tests."))
+        await am.prompts.create(PromptSpec(name="planner", template="Plan work."))
         await am.prompts.set_label("planner", "prod", version=1)
     return AgentSpec(
         name=name, description="Plans tests", model="gpt-5.4", prompt="planner@prod", mcp_servers=[binding]

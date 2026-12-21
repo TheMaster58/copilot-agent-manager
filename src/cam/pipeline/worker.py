@@ -1,6 +1,6 @@
 """Workers: processes that claim queued pipeline runs and execute them.
 
-    async with cam.AgentManager.from_settings(application="qa-pipeline") as am:
+    async with cam.AgentManager.from_settings(application="my-app") as am:
         await am.pipelines.worker(concurrency=4).run(stop=stop_event)
 
 A worker claims the oldest claimable run of its application with ``FOR UPDATE SKIP LOCKED``

@@ -65,9 +65,9 @@ jobs:
           {
             echo "### CLI output"
             echo '```'
-            uv run cam agents list --app qa-pipeline
-            uv run cam agents show test-planner --app qa-pipeline
-            uv run cam agents history code-reader --app qa-pipeline
+            uv run cam agents list --app demo-app
+            uv run cam agents show planner --app demo-app
+            uv run cam agents history code-reader --app demo-app
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Try the CLI on the demo data (phase 2)
@@ -77,9 +77,9 @@ jobs:
             echo "### CLI output"
             echo '```'
             uv run cam mcp list
-            uv run cam mcp tools issues --app qa-pipeline
-            uv run cam apps grants qa-pipeline --actor qa-owner@demo
-            uv run cam agents mcp-access issue-triager --app qa-pipeline
+            uv run cam mcp tools issues --app demo-app
+            uv run cam apps grants demo-app --actor app-owner@demo
+            uv run cam agents mcp-access issue-triager --app demo-app
             uv run cam secrets list --actor platform-admin@demo
             uv run cam mcp history issues
             echo '```'
@@ -90,9 +90,9 @@ jobs:
           {
             echo "### CLI output"
             echo '```'
-            uv run cam runs list --app qa-runtime
-            uv run cam runs show latest --app qa-runtime
-            uv run cam runs events latest --app qa-runtime
+            uv run cam runs list --app demo-runtime
+            uv run cam runs show latest --app demo-runtime
+            uv run cam runs events latest --app demo-runtime
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Try the CLI on the demo data (phase 4)
@@ -101,10 +101,10 @@ jobs:
           {
             echo "### CLI output"
             echo '```'
-            uv run cam pipelines list --app qa-pipelines
-            uv run cam pipelines show qa-from-issue --app qa-pipelines
-            uv run cam pipelines runs --app qa-pipelines
-            uv run cam pipelines run-show latest --app qa-pipelines
+            uv run cam pipelines list --app demo-pipelines
+            uv run cam pipelines show issue-notes --app demo-pipelines
+            uv run cam pipelines runs --app demo-pipelines
+            uv run cam pipelines run-show latest --app demo-pipelines
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Try the CLI on the demo data (phase 5)
@@ -113,8 +113,8 @@ jobs:
           {
             echo "### CLI output"
             echo '```'
-            uv run cam pipelines runs --app qa-durable
-            uv run cam pipelines run-show latest --app qa-durable
+            uv run cam pipelines runs --app demo-durable
+            uv run cam pipelines run-show latest --app demo-durable
             uv run cam pipelines runs --app crash-demo-fan
             uv run cam pipelines run-show latest --app crash-demo-fan
             echo '```'

@@ -37,10 +37,10 @@ cam mcp add issues --transport local --command python --arg server.py
 cam secrets put issues-bot --kind env --field ISSUES_API_TOKEN      # prompts, hidden
 cam mcp auth bind issues issues-bot --env 'ISSUES_API_TOKEN={{ secret.ISSUES_API_TOKEN }}'
 cam mcp discover issues
-cam apps make-available qa-pipeline issues --ceiling read_only
-cam apps mode qa-pipeline issues read_only
-cam apps allow qa-pipeline issues add_comment
-cam mcp tools issues --app qa-pipeline       # every tool, with the app's status and the agents using it
+cam apps make-available my-app issues --ceiling read_only
+cam apps mode my-app issues read_only
+cam apps allow my-app issues add_comment
+cam mcp tools issues --app my-app       # every tool, with the app's status and the agents using it
 ```
 
 ## Running agents
@@ -62,10 +62,10 @@ from pydantic import BaseModel
 import cam
 
 class Plan(BaseModel):
-    cases: list[str]
+    steps: list[str]
 
-async with cam.AgentManager.from_settings(application="qa-pipeline") as am:   # COPILOT_GITHUB_TOKEN in env
-    result = await am.run_agent("test-planner", "Plan tests for PROJ-1", output=Plan, vars={"product": "checkout"})
+async with cam.AgentManager.from_settings(application="my-app") as am:   # COPILOT_GITHUB_TOKEN in env
+    result = await am.run_agent("planner", "Plan the fix for PROJ-1", output=Plan, vars={"product": "checkout"})
     print(result.status, result.data, result.subagents_used, result.tool_calls)
 ```
 
@@ -79,7 +79,7 @@ steps the code chooses** (a DAG cam executes). Use steps when order, typed hand-
 fan-out must be guaranteed.
 
 - **Pipelines** with drafts, validated publishing, labels and rollback, like agents. A version is
-  immutable; agent steps refer to agents by label (`test-planner@prod`) or pin a version (`:3`).
+  immutable; agent steps refer to agents by label (`planner@prod`) or pin a version (`:3`).
 - **Step types**: `agent` (one session), `parallel` (one session per item of a list, with its own
   concurrency limit and fail-fast), and `transform` (your Python function, `@cam.transform`).
 - **Wiring in Jinja2**: templates and expressions see `input`, `steps.<key>.output` and `run`;
@@ -93,30 +93,30 @@ fan-out must be guaranteed.
 import cam
 from cam import PipelineSpec, StepSpec, RetrySpec
 
-@cam.transform("write_tests")
-async def write_tests(ctx: cam.TransformContext) -> dict:
-    ...  # ctx.steps["generate"] is a list of GeneratedTest dicts; ctx.step_run_id is an idempotency key
+@cam.transform("write_notes")
+async def write_notes(ctx: cam.TransformContext) -> dict:
+    ...  # ctx.steps["generate"] is a list of Note dicts; ctx.step_run_id is an idempotency key
     return {"files": [...]}
 
-qa = PipelineSpec(
-    name="qa-from-issue",
+spec = PipelineSpec(
+    name="issue-notes",
     input_schema={"type": "object", "required": ["issue_key"], "properties": {"issue_key": {"type": "string"}}},
     steps=[
-        StepSpec(key="context", type="agent", agent="requirements-analyst",
-                 input_template="Read issue {{ input.issue_key }} and list its requirements."),
-        StepSpec(key="plan", type="agent", agent="test-planner", depends_on=["context"],
+        StepSpec(key="context", type="agent", agent="issue-analyst",
+                 input_template="Read issue {{ input.issue_key }} and list its key points."),
+        StepSpec(key="plan", type="agent", agent="planner", depends_on=["context"],
                  input_template="{{ steps.context.output | tojson }}"),
-        StepSpec(key="generate", type="parallel", agent="test-writer", depends_on=["plan"],
-                 config={"over": "steps.plan.output.cases", "as": "case", "max_concurrency": 3},
-                 input_template="Write a test for {{ case | tojson }}", output_schema=GeneratedTest,
+        StepSpec(key="generate", type="parallel", agent="note-writer", depends_on=["plan"],
+                 config={"over": "steps.plan.output.steps", "as": "item", "max_concurrency": 3},
+                 input_template="Write a note for {{ item | tojson }}", output_schema=Note,
                  retry=RetrySpec(max_attempts=2, retry_on=["validation", "timeout"])),
-        StepSpec(key="write", type="transform", depends_on=["generate"], config={"fn": "write_tests"}),
+        StepSpec(key="write", type="transform", depends_on=["generate"], config={"fn": "write_notes"}),
     ],
 )
 
-async with cam.AgentManager.from_settings(application="qa-pipeline") as am:
-    await am.pipelines.apply(qa)                      # draft + publish + move the prod label
-    result = await am.pipelines.run("qa-from-issue", {"issue_key": "PROJ-1"})
+async with cam.AgentManager.from_settings(application="my-app") as am:
+    await am.pipelines.apply(spec)                    # draft + publish + move the prod label
+    result = await am.pipelines.run("issue-notes", {"issue_key": "PROJ-1"})
     print(result.status, result.output, result.input_tokens)
 ```
 
@@ -161,7 +161,7 @@ credential and bind it:
 
 ```bash
 cam secrets put copilot-acme --kind bearer --actor admin@example.com      # prompts for the token
-cam secrets copilot-bind copilot-acme --app qa-pipeline --tenant acme --actor admin@example.com
+cam secrets copilot-bind copilot-acme --app my-app --tenant acme --actor admin@example.com
 cam secrets copilot-list --actor admin@example.com
 ```
 
