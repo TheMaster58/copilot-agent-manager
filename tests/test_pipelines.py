@@ -43,23 +43,23 @@ class GeneratedTest(BaseModel):
 WRITTEN: list[dict[str, Any]] = []
 
 
-@transform("qa_collect")
-async def qa_collect(ctx: TransformContext) -> dict[str, Any]:
+@transform("pipeline_collect")
+async def collect(ctx: TransformContext) -> dict[str, Any]:
     files = [t["filename"] for t in ctx.steps["generate"]]
     WRITTEN.append({"step_run_id": str(ctx.step_run_id), "files": files, "prefix": ctx.config.get("prefix")})
     return {"files": [f"{ctx.config.get('prefix', '')}{f}" for f in files], "issue": ctx.input["issue_key"]}
 
 
-@transform("qa_notify")
-def qa_notify(ctx: TransformContext) -> dict[str, Any]:
+@transform("pipeline_notify")
+def notify(ctx: TransformContext) -> dict[str, Any]:
     return {"notified": ctx.input["issue_key"], "cases": len(ctx.steps["plan"]["cases"])}
 
 
-async def setup_qa(am: AgentManager) -> None:
+async def setup_pipeline_agents(am: AgentManager) -> None:
     for name, template in [
         ("analyst", "ROLE=analyst. You collect requirements."),
-        ("planner", "ROLE=planner. You plan tests for {{ product }}."),
-        ("writer", "ROLE=writer. You write Playwright tests."),
+        ("planner", "ROLE=planner. You plan work for {{ product }}."),
+        ("writer", "ROLE=writer. You write one item."),
     ]:
         await am.prompts.create(
             PromptSpec(
@@ -74,8 +74,8 @@ async def setup_qa(am: AgentManager) -> None:
         await am.prompts.set_label(name, "prod", version=1)
     for name, prompt, schema in [
         ("requirements-analyst", "analyst@prod", Requirements.model_json_schema()),
-        ("test-planner", "planner@prod", Plan.model_json_schema()),
-        ("playwright-writer", "writer@prod", None),
+        ("planner", "planner@prod", Plan.model_json_schema()),
+        ("item-writer", "writer@prod", None),
     ]:
         await am.agents.save_draft(
             AgentSpec(
@@ -85,7 +85,7 @@ async def setup_qa(am: AgentManager) -> None:
         await am.agents.publish(name, label="prod")
 
 
-def qa_spec(**overrides: Any) -> PipelineSpec:
+def pipeline_spec(**overrides: Any) -> PipelineSpec:
     steps = [
         StepSpec(
             key="context",
@@ -96,7 +96,7 @@ def qa_spec(**overrides: Any) -> PipelineSpec:
         StepSpec(
             key="plan",
             type="agent",
-            agent="test-planner@prod",
+            agent="planner@prod",
             depends_on=["context"],
             input_template="{{ steps.context.output | tojson }}",
             vars={"product": "input.product"},
@@ -104,7 +104,7 @@ def qa_spec(**overrides: Any) -> PipelineSpec:
         StepSpec(
             key="generate",
             type="parallel",
-            agent="playwright-writer",
+            agent="item-writer",
             depends_on=["plan"],
             config={"over": "steps.plan.output.cases", "as": "case", "max_concurrency": 2},
             input_template="Write test {{ index }} for: {{ case | tojson }}",
@@ -116,17 +116,17 @@ def qa_spec(**overrides: Any) -> PipelineSpec:
             type="transform",
             depends_on=["plan"],
             when="input.notify | default(false)",
-            config={"fn": "qa_notify"},
+            config={"fn": "pipeline_notify"},
         ),
         StepSpec(
             key="publish",
             type="transform",
             depends_on=["generate"],
-            config={"fn": "qa_collect", "prefix": "tests/"},
+            config={"fn": "pipeline_collect", "prefix": "out/"},
         ),
     ]
     data: dict[str, Any] = {
-        "name": "qa-from-jira",
+        "name": "from-issue",
         "input_schema": {
             "type": "object",
             "required": ["issue_key"],
@@ -187,9 +187,7 @@ class Model:
             if self.bad_writes > 0 and n == "0":
                 self.bad_writes -= 1
                 return "this is not json"
-            return json.dumps(
-                {"filename": f"case_{n}.spec.ts", "code": f"test('case {n}', async () => {{}});"}
-            )
+            return json.dumps({"filename": f"item_{n}.md", "code": f"# Item {n}"})
         finally:
             self.active -= 1
 
@@ -202,7 +200,7 @@ def use_model(am: AgentManager, model: Model) -> FakeCopilotClient:
 
 
 async def test_definition_rules(am: AgentManager) -> None:
-    await setup_qa(am)
+    await setup_pipeline_agents(am)
     with pytest.raises(PydanticValidationError, match="cycle"):
         PipelineSpec(
             name="loop",
@@ -212,13 +210,13 @@ async def test_definition_rules(am: AgentManager) -> None:
             ],
         )
     with pytest.raises(PydanticValidationError, match=r"needs config\.over"):
-        StepSpec(key="g", type="parallel", agent="playwright-writer")
+        StepSpec(key="g", type="parallel", agent="item-writer")
     with pytest.raises(PydanticValidationError, match="unknown steps"):
         PipelineSpec(
             name="p", steps=[StepSpec(key="a", type="transform", config={"fn": "x"}, depends_on=["zz"])]
         )
 
-    bad = qa_spec(
+    bad = pipeline_spec(
         steps=[
             StepSpec(key="a", type="agent", agent="nobody", input_template="{{ input.x "),
             StepSpec(key="b", type="transform", config={"fn": "x"}, when="input.("),
@@ -233,22 +231,22 @@ async def test_definition_rules(am: AgentManager) -> None:
 
     # A label that does not exist is caught at publish.
     await am.pipelines.save_draft(
-        PipelineSpec(name="lbl", steps=[StepSpec(key="a", type="agent", agent="test-planner@staging")])
+        PipelineSpec(name="lbl", steps=[StepSpec(key="a", type="agent", agent="planner@staging")])
     )
     with pytest.raises(ValidationFailedError) as exc2:
         await am.pipelines.publish("lbl")
     assert any("no label 'staging'" in p for p in exc2.value.problems)
 
-    v1 = await am.pipelines.apply(qa_spec())
+    v1 = await am.pipelines.apply(pipeline_spec())
     assert (v1.version, v1.status, v1.labels) == (1, "published", ("prod",))
     assert [s.key for s in v1.steps] == ["context", "plan", "generate", "notify", "publish"]
-    again = await am.pipelines.apply(qa_spec())
+    again = await am.pipelines.apply(pipeline_spec())
     assert again.reused and again.version == 1
-    v2 = await am.pipelines.apply(qa_spec(max_concurrency=2))
+    v2 = await am.pipelines.apply(pipeline_spec(max_concurrency=2))
     assert v2.version == 2 and v2.labels == ("prod",)
-    history = await am.pipelines.label_history("qa-from-jira")
+    history = await am.pipelines.label_history("from-issue")
     assert [(h.from_version, h.to_version) for h in history] == [(1, 2), (None, 1)]
-    assert [p.name for p in await am.pipelines.list()] == ["lbl", "qa-from-jira"]
+    assert [p.name for p in await am.pipelines.list()] == ["from-issue", "lbl"]
 
     # Published versions and their steps are immutable in the database itself.
     async with am.db.transaction() as s:
@@ -261,20 +259,20 @@ async def test_definition_rules(am: AgentManager) -> None:
             )
 
 
-async def test_qa_pipeline_runs_inline(am: AgentManager) -> None:
-    await setup_qa(am)
-    await am.pipelines.apply(qa_spec())
+async def test_pipeline_runs_inline(am: AgentManager) -> None:
+    await setup_pipeline_agents(am)
+    await am.pipelines.apply(pipeline_spec())
     model = Model(cases=3)
     use_model(am, model)
     WRITTEN.clear()
 
     result = await am.pipelines.run(
-        "qa-from-jira", {"issue_key": "PROJ-1", "product": "checkout"}, tenant_id="acme"
+        "from-issue", {"issue_key": "PROJ-1", "product": "checkout"}, tenant_id="acme"
     )
 
     assert result.ok, result.error
     assert result.output == {
-        "files": ["tests/case_0.spec.ts", "tests/case_1.spec.ts", "tests/case_2.spec.ts"],
+        "files": ["out/item_0.md", "out/item_1.md", "out/item_2.md"],
         "cases": 3,
     }
     assert {k: s.status for k, s in result.steps.items()} == {
@@ -284,7 +282,7 @@ async def test_qa_pipeline_runs_inline(am: AgentManager) -> None:
         "notify": "skipped",
         "publish": "succeeded",
     }
-    assert [t["filename"] for t in result.steps["generate"].output] == [f"case_{i}.spec.ts" for i in range(3)]
+    assert [t["filename"] for t in result.steps["generate"].output] == [f"item_{i}.md" for i in range(3)]
     assert len(result.steps["generate"].agent_run_ids) == 3
     assert model.max_active == 2  # config.max_concurrency of the parallel step
     assert (result.input_tokens, result.output_tokens) == (500, 50)  # 5 sessions x 100/10
@@ -295,19 +293,19 @@ async def test_qa_pipeline_runs_inline(am: AgentManager) -> None:
     planner_session = next(
         s for s in am.clients._factory().sessions if "planner" in s.kwargs["system_message"]["content"]
     )
-    assert "plan tests for checkout" in planner_session.kwargs["system_message"]["content"]
-    assert WRITTEN[-1]["prefix"] == "tests/" and len(WRITTEN) == 1
+    assert "plan work for checkout" in planner_session.kwargs["system_message"]["content"]
+    assert WRITTEN[-1]["prefix"] == "out/" and len(WRITTEN) == 1
 
     info = await am.pipelines.run_info(result.run_id)
     assert info.status == "succeeded" and info.tenant_id == "acme"
-    assert info.pipeline == "qa-from-jira" and info.version == 1
+    assert info.pipeline == "from-issue" and info.version == 1
     gen = next(s for s in info.steps if s.key == "generate")
     assert sorted(a.item for a in gen.agent_runs) == [0, 1, 2]
-    assert all(a.agent == "playwright-writer" for a in gen.agent_runs)
+    assert all(a.agent == "item-writer" for a in gen.agent_runs)
     assert info.input_tokens == 500
     latest = await am.pipelines.runs.get("latest")
     assert latest.id == result.run_id
-    assert [r.id for r in await am.pipelines.runs.list("qa-from-jira")] == [result.run_id]
+    assert [r.id for r in await am.pipelines.runs.list("from-issue")] == [result.run_id]
 
     # The transform got the step run id as an idempotency key.
     publish = next(s for s in info.steps if s.key == "publish")
@@ -315,11 +313,11 @@ async def test_qa_pipeline_runs_inline(am: AgentManager) -> None:
 
 
 async def test_validation_retry_then_success(am: AgentManager) -> None:
-    await setup_qa(am)
-    await am.pipelines.apply(qa_spec())
+    await setup_pipeline_agents(am)
+    await am.pipelines.apply(pipeline_spec())
     # Item 0 answers garbage twice (first turn and the repair turn), so attempt 1 fails validation.
     use_model(am, Model(cases=2, bad_writes=2))
-    result = await am.pipelines.run("qa-from-jira", {"issue_key": "PROJ-2"})
+    result = await am.pipelines.run("from-issue", {"issue_key": "PROJ-2"})
     assert result.ok, result.error
     info = await am.pipelines.run_info(result.run_id)
     gen = next(s for s in info.steps if s.key == "generate")
@@ -329,10 +327,10 @@ async def test_validation_retry_then_success(am: AgentManager) -> None:
 
 
 async def test_failing_item_fails_the_run_and_stops_downstream(am: AgentManager) -> None:
-    await setup_qa(am)
-    await am.pipelines.apply(qa_spec())
+    await setup_pipeline_agents(am)
+    await am.pipelines.apply(pipeline_spec())
     use_model(am, Model(cases=3, fail_item=1))
-    result = await am.pipelines.run("qa-from-jira", {"issue_key": "PROJ-3", "notify": True})
+    result = await am.pipelines.run("from-issue", {"issue_key": "PROJ-3", "notify": True})
     assert result.status == "failed"
     assert "step 'generate' failed" in (result.error or "") and "item 1" in (result.error or "")
     assert result.steps["notify"].status == "succeeded"  # ran in parallel with generate, before the failure
@@ -342,16 +340,16 @@ async def test_failing_item_fails_the_run_and_stops_downstream(am: AgentManager)
     assert "model exploded" in json.dumps(next(s.error for s in info.steps if s.key == "generate"))
 
     with pytest.raises(PipelineRunError) as exc:
-        await am.pipelines.run("qa-from-jira", {"issue_key": "PROJ-3"}, raise_on_failure=True)
+        await am.pipelines.run("from-issue", {"issue_key": "PROJ-3"}, raise_on_failure=True)
     assert exc.value.result.status == "failed"
 
 
 async def test_preconditions_refuse_before_running(am: AgentManager) -> None:
-    await setup_qa(am)
-    await am.pipelines.apply(qa_spec())
+    await setup_pipeline_agents(am)
+    await am.pipelines.apply(pipeline_spec())
     use_model(am, Model())
     with pytest.raises(ValidationFailedError, match="input"):
-        await am.pipelines.run("qa-from-jira", {"wrong": 1})
+        await am.pipelines.run("from-issue", {"wrong": 1})
     await am.pipelines.apply(
         PipelineSpec(
             name="needs-fn", steps=[StepSpec(key="a", type="transform", config={"fn": "not_registered"})]
@@ -383,7 +381,7 @@ pipelines:
     input_schema: {{type: object, required: [issue_key]}}
     steps:
       - {{key: read, type: agent, agent: summary-agent, input_template: "Summarise {{{{ input.issue_key }}}}"}}
-      - {{key: notify, type: transform, depends_on: [read], config: {{fn: qa_notify}}, when: "false"}}
+      - {{key: notify, type: transform, depends_on: [read], config: {{fn: pipeline_notify}}, when: "false"}}
 """,
         encoding="utf-8",
     )

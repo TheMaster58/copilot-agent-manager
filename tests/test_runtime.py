@@ -51,7 +51,7 @@ async def read_repo_file(params: RepoFile, ctx: ToolContext) -> str:
 
 
 async def setup_agents(am: AgentManager, registry: ToolRegistry) -> str:
-    """test-planner (root, MCP issues tools) with sub-agent code-reader (custom tool + builtin)."""
+    """planner (root, MCP issues tools) with sub-agent code-reader (custom tool + builtin)."""
     registry.register(read_repo_file, description="Read a file from the repo")
     await am.tools.sync_registry(registry)
     await am.tools.register_builtins(["view", "grep"])
@@ -76,7 +76,7 @@ async def setup_agents(am: AgentManager, registry: ToolRegistry) -> str:
 
     for name, template in [
         ("reader", "You read code for {{ product }}."),
-        ("planner", "You plan tests for {{ product }}. Run {{ run.id }}."),
+        ("planner", "You plan work for {{ product }}. Run {{ run.id }}."),
     ]:
         await am.prompts.create(
             PromptSpec(
@@ -102,8 +102,8 @@ async def setup_agents(am: AgentManager, registry: ToolRegistry) -> str:
     await am.agents.publish("code-reader", label="prod")
     await am.agents.save_draft(
         AgentSpec(
-            name="test-planner",
-            description="Plans tests",
+            name="planner",
+            description="Plans work",
             model="gpt-5-mini",
             prompt="planner@prod",
             mcp_servers=[
@@ -113,7 +113,7 @@ async def setup_agents(am: AgentManager, registry: ToolRegistry) -> str:
             output_schema=PlanOut.model_json_schema(),
         )
     )
-    await am.agents.publish("test-planner", label="prod")
+    await am.agents.publish("planner", label="prod")
     return server
 
 
@@ -134,14 +134,14 @@ async def test_session_config_shape(admin_am: AgentManager, registry: ToolRegist
         return '{"cases": [{"title": "t"}]}'
 
     use_fake(am, script)
-    result = await am.run_agent("test-planner", "Plan tests for PROJ-1", vars={"product": "checkout"})
+    result = await am.run_agent("planner", "Plan the fix for PROJ-1", vars={"product": "checkout"})
     assert result.ok, result.error
 
     k = describe(captured)
     assert k["model"] == "gpt-5-mini"
     assert k["session_id"] == f"cam-{result.run_id}"
     assert k["system_message"]["mode"] == "replace"
-    assert k["system_message"]["content"] == f"You plan tests for checkout. Run {result.run_id}."
+    assert k["system_message"]["content"] == f"You plan work for checkout. Run {result.run_id}."
     assert set(k["tools"]["available_tools"]) == {
         "custom:read_repo_file",
         "builtin:view",
@@ -184,7 +184,7 @@ async def test_run_with_subagent_tools_scope_and_no_secrets(
         return '```json\n{"cases": [{"title": "empty password is rejected"}]}\n```'
 
     fake = use_fake(am, script)
-    result = await am.run_agent("test-planner", "Plan tests for PROJ-1", output=PlanOut, tenant_id="acme")
+    result = await am.run_agent("planner", "Plan the fix for PROJ-1", output=PlanOut, tenant_id="acme")
 
     assert result.ok, result.error
     assert isinstance(result.data, PlanOut) and result.data.cases[0].title == "empty password is rejected"
@@ -203,7 +203,7 @@ async def test_run_with_subagent_tools_scope_and_no_secrets(
     types = [e["type"] for e in events]
     assert "subagent.started" in types and types.count("cam.mcp_scope_denied") == 2
     assert {e["agent"] for e in events if e["type"] == "tool.execution_start"} == {
-        "test-planner",
+        "planner",
         "code-reader",
     }
 
@@ -228,12 +228,12 @@ async def test_output_repair_turn(admin_am: AgentManager, registry: ToolRegistry
         return next(answers)
 
     fake = use_fake(am, script)
-    result = await am.run_agent("test-planner", "Plan", output=PlanOut)
+    result = await am.run_agent("planner", "Plan", output=PlanOut)
     assert result.ok and result.data == PlanOut(cases=[])
     assert "failed validation" in fake.sessions[0].prompts[1]
 
     answers = iter(["nope", "still nope"])
-    failed = await am.run_agent("test-planner", "Plan", output=PlanOut)
+    failed = await am.run_agent("planner", "Plan", output=PlanOut)
     assert not failed.ok and "did not match the schema" in (failed.error or "")
     assert (await am.runs.get(failed.run_id)).status == "failed"
 
@@ -244,7 +244,7 @@ async def test_revoked_required_tool_stops_the_run(admin_am: AgentManager, regis
     await am.admin.deny_tools(am.application_name, server, ["get_issue"])
     use_fake(am, lambda s, p: None)  # never reached
     with pytest.raises(RunPreconditionError, match="get_issue is denied"):
-        await am.run_agent("test-planner", "Plan")
+        await am.run_agent("planner", "Plan")
 
     # An optional tool that was revoked is just left out, and the run says so.
     await am.admin.clear_tools(am.application_name, server, ["get_issue"])
@@ -254,8 +254,8 @@ async def test_revoked_required_tool_stops_the_run(admin_am: AgentManager, regis
         return json.dumps({"cases": []})
 
     fake = use_fake(am, script)
-    result = await am.run_agent("test-planner", "Plan")
-    assert result.ok and result.dropped_tools == {"test-planner": {f"{server}-search_issues": "denied"}}
+    result = await am.run_agent("planner", "Plan")
+    assert result.ok and result.dropped_tools == {"planner": {f"{server}-search_issues": "denied"}}
     assert fake.sessions[0].kwargs["mcp"]["servers"][server]["tools"] == ["get_issue"]
 
 
@@ -268,7 +268,7 @@ async def test_stream_agent_yields_events(admin_am: AgentManager, registry: Tool
         return '{"cases": []}'
 
     use_fake(am, script)
-    seen = [ev.type async for ev in am.stream_agent("test-planner", "Plan")]
+    seen = [ev.type async for ev in am.stream_agent("planner", "Plan")]
     assert "assistant.message_delta" in seen and seen[-1] == "cam.run_finished"
 
 
@@ -300,7 +300,7 @@ async def test_real_sdk_accepts_the_session_config(
     am.clients._real = real_client  # type: ignore[attr-defined]
     use_fake(am, script)
     try:
-        result = await am.run_agent("test-planner", "Plan")
+        result = await am.run_agent("planner", "Plan")
     finally:
         await real_client.stop()
     assert result.ok, result.error

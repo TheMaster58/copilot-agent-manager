@@ -26,7 +26,7 @@ from cam.db import migrate
 from cam.specs import AgentSpec
 
 ROOT = Path(__file__).resolve().parent.parent
-EXAMPLES = ROOT / "examples" / "qa"
+EXAMPLES = ROOT / "examples" / "basic"
 
 
 class Report:
@@ -75,25 +75,25 @@ async def phase1(dsn: str, r: Report) -> None:
     current = await migrate.current(dsn)
     r.check("migrations applied", current == migrate.head_revision(), f"revision `{current}`")
 
-    r.h("2. Apply the example definitions (examples/qa/v1)")
+    r.h("2. Apply the example definitions (examples/basic/v1)")
     rep = await apply_definitions(EXAMPLES / "v1", settings=settings, actor="phase-demo")
     changes_table(r, rep)
     r.check(
         "agents created",
-        {c.name for c in rep.changes if c.kind == "agent"} == {"code-reader", "test-planner"},
+        {c.name for c in rep.changes if c.kind == "agent"} == {"code-reader", "planner"},
     )
 
     r.h("3. Apply the same file again")
     again = await apply_definitions(EXAMPLES / "v1", settings=settings, actor="phase-demo")
     r.check("second apply changes nothing", not again.changed)
 
-    r.h("4. Apply the second revision (examples/qa/v2)")
+    r.h("4. Apply the second revision (examples/basic/v2)")
     v2 = await apply_definitions(EXAMPLES / "v2", settings=settings, actor="phase-demo")
     changes_table(r, v2)
 
-    async with AgentManager.from_settings(settings, application="qa-pipeline", registry=ToolRegistry()) as am:
+    async with AgentManager.from_settings(settings, application="demo-app", registry=ToolRegistry()) as am:
         reader = await am.agents.versions("code-reader")
-        planner = await am.agents.versions("test-planner")
+        planner = await am.agents.versions("planner")
         r.table(
             ["agent", "version", "status", "model", "prompt", "labels"],
             [
@@ -113,7 +113,7 @@ async def phase1(dsn: str, r: Report) -> None:
             reader[-1].version == 2 and reader[-1].model == "gpt-5.4-mini",
         )
         r.check(
-            "test-planner got v2 pinned to prompt v2",
+            "planner got v2 pinned to prompt v2",
             planner[-1].version == 2 and planner[-1].prompt_version == 2,
         )
         r.check("prod label moved to v2", (await am.agents.get("code-reader@prod")).version == 2)
@@ -167,7 +167,7 @@ async def phase2(dsn: str, r: Report) -> None:
     from cam.specs import CredentialSpec, McpAuthBinding, McpBinding, McpServerSpec, PromptSpec
 
     settings = CamSettings(dsn=dsn)
-    admin_actor, owner_actor = "platform-admin@demo", "qa-owner@demo"
+    admin_actor, owner_actor = "platform-admin@demo", "app-owner@demo"
     key_v1 = generate_key()
     keys = LocalKeyring.from_string(f"v1:{key_v1}")
     token = "demo-" + pysecrets.token_hex(12)
@@ -232,7 +232,7 @@ async def phase2(dsn: str, r: Report) -> None:
 
     r.h("3. The credential is stored only as ciphertext")
     async with AgentManager(
-        settings, application="qa-pipeline", actor=admin_actor, key_provider=keys, registry=ToolRegistry()
+        settings, application="demo-app", actor=admin_actor, key_provider=keys, registry=ToolRegistry()
     ) as am:
         async with am.db.transaction() as s:
             row = (
@@ -254,21 +254,21 @@ async def phase2(dsn: str, r: Report) -> None:
         )
         r.check("the token appears nowhere in the stored row", token.encode() not in raw)
 
-        r.h("4. Make the server available to qa-pipeline, with limits")
+        r.h("4. Make the server available to demo-app, with limits")
         await am.admin.make_available(
-            "qa-pipeline", "issues", ceiling_mode="read_only", owner_can_bind_credentials=True
+            "demo-app", "issues", ceiling_mode="read_only", owner_can_bind_credentials=True
         )
-        await am.admin.grant_role(owner_actor, "app_owner", "qa-pipeline")
-        r.p(f"Ceiling `read_only`; `{owner_actor}` owns qa-pipeline.")
+        await am.admin.grant_role(owner_actor, "app_owner", "demo-app")
+        r.p(f"Ceiling `read_only`; `{owner_actor}` owns demo-app.")
 
     async with AgentManager(
-        settings, application="qa-pipeline", actor=owner_actor, key_provider=keys, registry=ToolRegistry()
+        settings, application="demo-app", actor=owner_actor, key_provider=keys, registry=ToolRegistry()
     ) as owner:
-        await owner.admin.set_mode("qa-pipeline", "issues", "read_only")
-        await owner.admin.allow_tools("qa-pipeline", "issues", ["add_comment"], note="triager posts findings")
-        await owner.admin.deny_tools("qa-pipeline", "issues", ["delete_issue"])
+        await owner.admin.set_mode("demo-app", "issues", "read_only")
+        await owner.admin.allow_tools("demo-app", "issues", ["add_comment"], note="triager posts findings")
+        await owner.admin.deny_tools("demo-app", "issues", ["delete_issue"])
         try:
-            await owner.admin.set_mode("qa-pipeline", "issues", "all")
+            await owner.admin.set_mode("demo-app", "issues", "all")
             r.check("owner cannot go above the ceiling", False)
         except ValidationFailedError:
             r.check("owner cannot go above the ceiling", True)
@@ -280,7 +280,7 @@ async def phase2(dsn: str, r: Report) -> None:
 
         tools = await owner.mcp.list_tools("issues")
         r.table(
-            ["tool", "read-only", "destructive", "qa-pipeline status"],
+            ["tool", "read-only", "destructive", "demo-app status"],
             [[t.name, t.read_only, t.destructive, t.app_status] for t in tools],
         )
         r.check(
@@ -343,7 +343,7 @@ async def phase2(dsn: str, r: Report) -> None:
 
     r.h("6. The server changes a tool behind your back")
     async with AgentManager(
-        settings, application="qa-pipeline", actor=admin_actor, key_provider=keys, registry=ToolRegistry()
+        settings, application="demo-app", actor=admin_actor, key_provider=keys, registry=ToolRegistry()
     ) as am:
         await am.admin.upsert_server(server("2"))
         rep = await am.admin.discover("issues")
@@ -358,7 +358,7 @@ async def phase2(dsn: str, r: Report) -> None:
             "new tool is not allowed automatically",
             statuses(await am.mcp.list_tools("issues"))["link_issues"] == "not_allowed",
         )
-        await am.admin.approve_schema("qa-pipeline", "issues", ["add_comment"])
+        await am.admin.approve_schema("demo-app", "issues", ["add_comment"])
         access = (await am.agents.mcp_access("issue-triager@prod"))["issues"]
         r.check(
             "after re-approval the agent has its tools again",
@@ -383,13 +383,13 @@ class RepoFile(BaseModel):
     path: str = Field(description="Path inside the demo repository, e.g. login.py")
 
 
-class PlannedCase(BaseModel):
+class PlannedStep(BaseModel):
     title: str
-    expected: str
+    detail: str
 
 
 class Plan(BaseModel):
-    cases: list[PlannedCase]
+    steps: list[PlannedStep]
 
 
 async def read_repo_file(params: RepoFile, ctx: Any) -> str:
@@ -417,8 +417,8 @@ async def publish_agents(am: AgentManager, model: str) -> Any:
     await am.agents.publish("code-reader", label="prod")
     await am.agents.save_draft(
         AgentSpec(
-            name="test-planner",
-            description="Turns an issue into a short test plan",
+            name="planner",
+            description="Turns an issue into a short plan",
             model=model,
             prompt="planner@prod",
             mcp_servers=[
@@ -428,7 +428,7 @@ async def publish_agents(am: AgentManager, model: str) -> Any:
             output_schema=Plan.model_json_schema(),
         )
     )
-    return await am.agents.publish("test-planner", label="prod")
+    return await am.agents.publish("planner", label="prod")
 
 
 def explain_copilot_error(exc: Exception) -> str:
@@ -503,13 +503,13 @@ async def phase3(dsn: str, r: Report) -> None:
 
     async with AgentManager(
         settings,
-        application="qa-runtime",
+        application="demo-runtime",
         actor=admin_actor,
         key_provider=keys,
         registry=registry,
         create_application=True,
     ) as am:
-        await am.admin.make_available("qa-runtime", "issues", ceiling_mode="read_only", mode="read_only")
+        await am.admin.make_available("demo-runtime", "issues", ceiling_mode="read_only", mode="read_only")
         await am.tools.register_builtins(["view"])
         for name, template in [
             (
@@ -519,7 +519,7 @@ async def phase3(dsn: str, r: Report) -> None:
             ),
             (
                 "planner",
-                "You are test-planner for {{ product }}. Read the issue with the issues tool, ask the "
+                "You are the planner agent for {{ product }}. Read the issue with the issues tool, ask the "
                 "code-reader sub-agent how the relevant code behaves, then reply with JSON only.",
             ),
         ]:
@@ -536,7 +536,7 @@ async def phase3(dsn: str, r: Report) -> None:
             await am.prompts.set_label(name, "prod", version=info.version)
         planner = await publish_agents(am, model)
         r.p(
-            f"`test-planner` v{planner.version} (model `{model}`) with MCP tools `issues-get_issue`, "
+            f"`planner` v{planner.version} (model `{model}`) with MCP tools `issues-get_issue`, "
             "`issues-search_issues` and sub-agent `code-reader` (custom tool `read_repo_file`)."
         )
 
@@ -553,11 +553,13 @@ async def phase3(dsn: str, r: Report) -> None:
             )  # not code-reader's tool
             await session.call_tool("issues-delete_issue", {"key": "PROJ-1"})  # never granted
             session.finish_subagent(child, "code-reader")
-            return json.dumps({"cases": [{"title": "empty password", "expected": "ValueError"}]})
+            return json.dumps(
+                {"steps": [{"title": "reject an empty password", "detail": "raise ValueError"}]}
+            )
 
         real_factory = am.clients._factory
         am.clients._factory = lambda: FakeCopilotClient(fake_script)
-        fake = await am.run_agent("test-planner", "Plan tests for issue PROJ-1", output=Plan)
+        fake = await am.run_agent("planner", "Plan the fix for issue PROJ-1", output=Plan)
         await am.clients.stop()
         am.clients._factory = real_factory
         k = describe(captured)
@@ -630,7 +632,7 @@ async def phase3(dsn: str, r: Report) -> None:
                 await publish_agents(am, candidate)
             tried.append(candidate)
             live = await am.run_agent(
-                "test-planner", "Plan two tests for issue PROJ-1.", output=Plan, timeout_s=240
+                "planner", "Plan two steps to fix issue PROJ-1.", output=Plan, timeout_s=240
             )
             if live.ok or "is not available" not in (live.error or ""):
                 break
@@ -676,7 +678,7 @@ async def phase3(dsn: str, r: Report) -> None:
             ],
         )
         if live.data is not None:
-            r.table(["test case", "expected"], [[c.title, c.expected] for c in live.data.cases])
+            r.table(["step", "detail"], [[st.title, st.detail] for st in live.data.steps])
         r.check(
             "live run succeeded with output matching the schema",
             live.ok and isinstance(live.data, Plan),
@@ -705,95 +707,97 @@ async def phase3(dsn: str, r: Report) -> None:
 
 
 # -- Phase 4 ----------------------------------------------------------------------------------
-class Requirements(BaseModel):
+class Findings(BaseModel):
     issue: str
     summary: str
-    requirements: list[str]
+    points: list[str]
 
 
-class GeneratedTest(BaseModel):
-    filename: str = Field(description="test_<something>.py")
-    code: str = Field(description="the whole pytest file")
+class Note(BaseModel):
+    filename: str = Field(description="<something>.md")
+    content: str = Field(description="the whole Markdown note, starting with a '# ' heading")
 
 
-async def write_tests(ctx: Any) -> dict[str, Any]:
-    """Transform: write each generated test to a folder named after the pipeline run (idempotent)."""
+def _note_file(filename: str, index: int | None = None) -> str:
     import re as _re
+
+    stem = _re.sub(r"[^a-z0-9_-]", "_", Path(filename).stem.lower()) or "note"
+    return f"{index}_{stem}.md" if index is not None else f"{stem}.md"
+
+
+def _notes_dir(ctx: Any) -> Path:
     import tempfile
 
-    out = Path(tempfile.gettempdir()) / "cam-demo-tests" / str(ctx.pipeline_run_id)
+    out = Path(tempfile.gettempdir()) / "cam-demo-notes" / str(ctx.pipeline_run_id)
     out.mkdir(parents=True, exist_ok=True)
-    files, invalid = [], []
-    for i, t in enumerate(ctx.steps["generate"]):
-        stem = _re.sub(r"[^a-z0-9_]", "_", Path(t["filename"]).stem.lower()) or "generated"
-        name = f"test_{i}_{stem.removeprefix('test_')}.py"
-        try:
-            compile(t["code"], name, "exec")
-        except SyntaxError as exc:
-            invalid.append(f"{name}: {exc.msg} (line {exc.lineno})")
-        (out / name).write_text(t["code"], encoding="utf-8")
+    return out
+
+
+async def write_notes(ctx: Any) -> dict[str, Any]:
+    """Transform: write each note to a folder named after the pipeline run (idempotent)."""
+    out = _notes_dir(ctx)
+    files = []
+    for i, note in enumerate(ctx.steps["generate"]):
+        name = _note_file(note["filename"], i)
+        (out / name).write_text(note["content"], encoding="utf-8")
         files.append(name)
-    return {"dir": str(out), "files": files, "invalid": invalid}
+    return {"dir": str(out), "files": files}
 
 
-async def run_tests(ctx: Any) -> dict[str, Any]:
-    """Transform: run the generated tests with pytest against examples/demo_repo."""
-    import re as _re
-
-    env = dict(os.environ, PYTHONPATH=str(ROOT / "examples" / "demo_repo"))
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", ctx.steps["write"]["dir"],
-        ctx.steps["write"]["dir"], env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-    )  # fmt: skip
-    raw, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-    text_ = raw.decode("utf-8", "replace")
-    summary = next((ln for ln in reversed(text_.splitlines()) if _re.search(r"passed|failed|error", ln)), "")
-    count = lambda word: int(m.group(1)) if (m := _re.search(rf"(\d+) {word}", summary)) else 0  # noqa: E731
-    return {"exit_code": proc.returncode, "summary": summary.strip("= "), "passed": count("passed"),
-            "failed": count("failed") + count("error")}  # fmt: skip
+async def check_notes(ctx: Any) -> dict[str, Any]:
+    """Transform: check that every written note is Markdown with a heading and a body."""
+    folder = Path(ctx.steps["write"]["dir"])
+    failed = []
+    for name in ctx.steps["write"]["files"]:
+        lines = [ln for ln in (folder / name).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not lines or not lines[0].startswith("# ") or len(lines) < 2:
+            failed.append(name)
+    passed = len(ctx.steps["write"]["files"]) - len(failed)
+    return {"passed": passed, "failed": len(failed), "failed_files": failed,
+            "summary": f"{passed} passed, {len(failed)} failed"}  # fmt: skip
 
 
-def qa_pipeline_spec() -> Any:
+def notes_pipeline_spec() -> Any:
     from cam.specs import PipelineSpec, RetrySpec, StepSpec
 
     return PipelineSpec(
-        name="qa-from-issue",
-        description="Issue -> requirements -> test plan -> one pytest file per case -> run them",
+        name="issue-notes",
+        description="Issue -> key points -> plan -> one Markdown note per step -> check the notes",
         input_schema={
             "type": "object",
             "required": ["issue_key"],
             "properties": {
                 "issue_key": {"type": "string"},
-                "max_cases": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
+                "max_items": {"type": "integer", "minimum": 1, "maximum": 5, "default": 2},
                 "product": {"type": "string"},
             },
         },
         max_concurrency=4,
         steps=[
             StepSpec(
-                key="context", type="agent", agent="requirements-analyst",
-                input_template="Read issue {{ input.issue_key }} and list the requirements it implies.",
+                key="context", type="agent", agent="issue-analyst",
+                input_template="Read issue {{ input.issue_key }} and list the key points it raises.",
             ),
             StepSpec(
-                key="plan", type="agent", agent="test-planner", depends_on=["context"],
+                key="plan", type="agent", agent="planner", depends_on=["context"],
                 vars={"product": "input.product"},
                 input_template=(
-                    "Requirements for {{ input.issue_key }}:\n{{ steps.context.output | tojson(2) }}\n\n"
-                    "Plan exactly {{ input.max_cases | default(2) }} test cases for login.py."
+                    "Key points of {{ input.issue_key }}:\n{{ steps.context.output | tojson(2) }}\n\n"
+                    "Plan exactly {{ input.max_items | default(2) }} steps to resolve it in login.py."
                 ),
             ),
             StepSpec(
-                key="generate", type="parallel", agent="test-writer", depends_on=["plan"],
-                config={"over": "steps.plan.output.cases[: input.max_cases | default(2)]", "as": "case",
+                key="generate", type="parallel", agent="note-writer", depends_on=["plan"],
+                config={"over": "steps.plan.output.steps[: input.max_items | default(2)]", "as": "item",
                         "max_concurrency": 2},
-                input_template="Write the pytest file for case {{ index + 1 }}:\n{{ case | tojson(2) }}",
-                output_schema=GeneratedTest.model_json_schema(),
+                input_template="Write the note for step {{ index + 1 }}:\n{{ item | tojson(2) }}",
+                output_schema=Note.model_json_schema(),
                 retry=RetrySpec(max_attempts=2, retry_on=["validation", "timeout"]),
             ),
-            StepSpec(key="write", type="transform", depends_on=["generate"], config={"fn": "write_tests"}),
-            StepSpec(key="check", type="transform", depends_on=["write"], config={"fn": "run_tests"}),
+            StepSpec(key="write", type="transform", depends_on=["generate"], config={"fn": "write_notes"}),
+            StepSpec(key="check", type="transform", depends_on=["write"], config={"fn": "check_notes"}),
         ],
-        output="{'files': steps.write.output.files, 'pytest': steps.check.output.summary}",
+        output="{'files': steps.write.output.files, 'check': steps.check.output.summary}",
     )  # fmt: skip
 
 
@@ -809,15 +813,15 @@ async def phase4(dsn: str, r: Report) -> None:
     keys = LocalKeyring.from_string(f"v1:{generate_key()}")
     admin_actor = "platform-admin@demo"
     model = os.environ.get("CAM_DEMO_MODEL", "auto")
-    app = "qa-pipelines"
+    app = "demo-pipelines"
 
     r.h("1. Set up: MCP server, four agents, two transforms and the pipeline")
     await migrate.upgrade(dsn)
     registry = ToolRegistry()
     registry.register(read_repo_file, description="Read a file from the application's repository")
     transforms = TransformRegistry()
-    transforms.register("write_tests", write_tests)
-    transforms.register("run_tests", run_tests)
+    transforms.register("write_notes", write_notes)
+    transforms.register("check_notes", check_notes)
     settings = CamSettings(dsn=dsn)
     await setup_issues_mcp(settings, keys, admin_actor, token)
 
@@ -827,17 +831,15 @@ async def phase4(dsn: str, r: Report) -> None:
     ) as am:  # fmt: skip
         await am.admin.make_available(app, "issues", ceiling_mode="read_only", mode="read_only")
         prompts = {
-            "analyst": "You are requirements-analyst. Read the issue with the issues tool (get_issue), then reply "
-            "with JSON only: the issue key, a one-line summary, and the concrete requirements it implies.",
+            "analyst": "You are issue-analyst. Read the issue with the issues tool (get_issue), then reply "
+            "with JSON only: the issue key, a one-line summary, and the key points it raises.",
             "reader": "You are code-reader. Use read_repo_file to read source files and explain precisely how the "
             "code behaves. Never guess file contents.",
-            "planner": "You are test-planner for {{ product }}. Ask the code-reader sub-agent how login.py "
-            "behaves, then reply with JSON only: the planned test cases, each with a title and the expected "
-            "behaviour.",
-            "writer": "You are test-writer. Read login.py with read_repo_file, then write one self-contained "
-            "pytest file for the test case you are given. The module under test is importable as `login` "
-            "(`from login import login`). Reply with JSON only: a filename like test_<what>.py and the full "
-            "file content in code.",
+            "planner": "You are the planner agent for {{ product }}. Ask the code-reader sub-agent how login.py "
+            "behaves, then reply with JSON only: the planned steps, each with a title and a short detail.",
+            "writer": "You are note-writer. Read login.py with read_repo_file, then write one short Markdown note "
+            "that explains the step you are given: what to change and why. Start the note with a '# ' heading. "
+            "Reply with JSON only: a filename like <what>.md and the full note in content.",
         }
         for name, template in prompts.items():
             info = await am.prompts.new_version(
@@ -849,22 +851,22 @@ async def phase4(dsn: str, r: Report) -> None:
             )  # fmt: skip
             await am.prompts.set_label(name, "prod", version=info.version)
         agents = [
-            AgentSpec(name="requirements-analyst", description="Reads an issue and lists its requirements",
-                      model=model, prompt="analyst@prod", output_schema=Requirements.model_json_schema(),
+            AgentSpec(name="issue-analyst", description="Reads an issue and lists its key points",
+                      model=model, prompt="analyst@prod", output_schema=Findings.model_json_schema(),
                       mcp_servers=[McpBinding(server="issues", tools=["get_issue"], required=["get_issue"])]),
             AgentSpec(name="code-reader", description="Reads the application's source code (login.py and "
                       "others) and explains exactly how it behaves", model=model, prompt="reader@prod",
                       tools=["read_repo_file"]),
-            AgentSpec(name="test-planner", description="Turns requirements into a short test plan", model=model,
+            AgentSpec(name="planner", description="Turns key points into a short plan", model=model,
                       prompt="planner@prod", subagents=[SubAgentRef(agent="code-reader@prod")],
                       output_schema=Plan.model_json_schema()),
-            AgentSpec(name="test-writer", description="Writes one pytest file for one planned case", model=model,
+            AgentSpec(name="note-writer", description="Writes one Markdown note for one planned step", model=model,
                       prompt="writer@prod", tools=["read_repo_file"]),
         ]  # fmt: skip
         for spec in agents:
             await am.agents.save_draft(spec)
             await am.agents.publish(spec.name, label="prod")
-        pv = await am.pipelines.apply(qa_pipeline_spec())
+        pv = await am.pipelines.apply(notes_pipeline_spec())
         r.p(f"Pipeline `{pv.pipeline}` v{pv.version} (label prod), agents on model `{model}`:")
         r.table(
             ["step", "type", "agent / transform", "after", "notes"],
@@ -872,7 +874,7 @@ async def phase4(dsn: str, r: Report) -> None:
               f"one session per item of `{st.config['over']}`, 2 at a time, retry on validation"
               if st.type == "parallel" else ""] for st in pv.steps],
         )  # fmt: skip
-        again = await am.pipelines.apply(qa_pipeline_spec())
+        again = await am.pipelines.apply(notes_pipeline_spec())
         r.check(
             "publishing the same definition again reuses v1", again.reused and again.version == pv.version
         )
@@ -886,7 +888,7 @@ async def phase4(dsn: str, r: Report) -> None:
             state["active"] += 1
             state["max_active"] = max(state["max_active"], state["active"])
             try:
-                if "test-writer" in system:  # meet the other writer, so overlap does not depend on timing
+                if "note-writer" in system:  # meet the other writer, so overlap does not depend on timing
                     state["writers"] += 1
                     if state["writers"] >= 2:
                         two_writers.set()
@@ -898,64 +900,61 @@ async def phase4(dsn: str, r: Report) -> None:
                         state["writers"] -= 1
                 await asyncio.sleep(0.05)
                 session.usage(120, 30)
-                if "requirements-analyst" in system:
+                if "issue-analyst" in system:
                     await session.call_tool("issues-get_issue", {"key": "PROJ-1"})
                     return json.dumps(
                         {
                             "issue": "PROJ-1",
                             "summary": "Empty password crashes login",
-                            "requirements": ["reject an empty password with a clear error"],
+                            "points": ["an empty password must be rejected with a clear error"],
                         }
                     )
-                if "test-planner" in system:
+                if "planner agent" in system:
                     return json.dumps(
                         {
-                            "cases": [
+                            "steps": [
                                 {
-                                    "title": "empty password is rejected",
-                                    "expected": "ValueError('password is required')",
+                                    "title": "reject an empty password",
+                                    "detail": "raise ValueError('password is required')",
                                 },
                                 {
-                                    "title": "short password is rejected",
-                                    "expected": "ValueError('password too short')",
+                                    "title": "reject a short password",
+                                    "detail": "raise ValueError('password too short')",
                                 },
-                                {"title": "a third case the pipeline caps away", "expected": "-"},
+                                {"title": "a third step the pipeline caps away", "detail": "-"},
                             ]
                         }
                     )
-                if "for case " in prompt:  # first turn; a repair turn keeps the session's case
-                    session.n = int(prompt.split("for case ")[1].split(":")[0])  # type: ignore[attr-defined]
+                if "for step " in prompt:  # first turn; a repair turn keeps the session's step
+                    session.n = int(prompt.split("for step ")[1].split(":")[0])  # type: ignore[attr-defined]
                 n = session.n  # type: ignore[attr-defined]
-                if n == 1 and state["bad"] > 0:  # case 1 answers prose twice: the attempt fails validation
+                if n == 1 and state["bad"] > 0:  # step 1 answers prose twice: the attempt fails validation
                     state["bad"] -= 1
-                    return "Sure! Here is your test."
-                pw, msg = ("''", "password is required") if n == 1 else ("'short'", "password too short")
-                code = (
-                    f"import pytest\nfrom login import login\n\n\ndef test_case_{n}():\n"
-                    f"    with pytest.raises(ValueError, match='{msg}'):\n        login('alice', {pw})\n"
-                )
-                return json.dumps({"filename": f"test_case_{n}.py", "code": code})
+                    return "Sure! Here is your note."
+                msg = "password is required" if n == 1 else "password too short"
+                content = f"# Step {n}\n\nIn login.py, raise ValueError('{msg}') before creating a session.\n"
+                return json.dumps({"filename": f"step_{n}.md", "content": content})
             finally:
                 state["active"] -= 1
 
         real_factory = am.clients._factory
         am.clients._factory = lambda: FakeCopilotClient(fake_script)
         am.clients._client = None
-        fake = await am.pipelines.run("qa-from-issue", {"issue_key": "PROJ-1", "max_cases": 2})
+        fake = await am.pipelines.run("issue-notes", {"issue_key": "PROJ-1", "max_items": 2})
         await am.clients.stop()
         am.clients._factory = real_factory
         am.clients._client = None
         step_table(r, await am.pipelines.runs.get(fake.run_id))
         r.check("scripted pipeline run succeeded", fake.ok, fake.error or "")
         if fake.ok:
-            r.check("plan was capped to 2 cases and 2 test files were written", len(fake.output["files"]) == 2,
+            r.check("plan was capped to 2 steps and 2 notes were written", len(fake.output["files"]) == 2,
                     ", ".join(fake.output["files"]))  # fmt: skip
-            r.check("generated tests ran with pytest", fake.steps["check"].output["passed"] == 2,
-                    fake.output["pytest"])  # fmt: skip
+            r.check("both notes passed the check", fake.steps["check"].output["passed"] == 2,
+                    fake.output["check"])  # fmt: skip
             r.check("the two writer sessions ran in parallel", state["max_active"] == 2)
             info = await am.pipelines.runs.get(fake.run_id)
             gen = next(s for s in info.steps if s.key == "generate")
-            r.check("the bad answer for case 1 was retried in a new session",
+            r.check("the bad answer for step 1 was retried in a new session",
                     [a.status for a in gen.agent_runs if a.item == 0] == ["failed", "succeeded"])  # fmt: skip
 
         r.h("3. A live run through the Copilot SDK")
@@ -964,7 +963,7 @@ async def phase4(dsn: str, r: Report) -> None:
             return
         r.p("This uses roughly 4 to 6 premium requests: one per agent session, plus any repair turns.")
         live = await am.pipelines.run(
-            "qa-from-issue", {"issue_key": "PROJ-1", "max_cases": 2, "product": "login"}
+            "issue-notes", {"issue_key": "PROJ-1", "max_items": 2, "product": "login"}
         )
         info = await am.pipelines.runs.get(live.run_id)
         step_table(r, info)
@@ -976,15 +975,14 @@ async def phase4(dsn: str, r: Report) -> None:
         if ctx_run is not None:
             tools = [e["data"].get("tool_name") for e in await am.runs.events(ctx_run.id)
                      if e["type"] == "tool.execution_start"]  # fmt: skip
-        r.check("requirements-analyst read the issue through MCP", "issues-get_issue" in tools,
+        r.check("issue-analyst read the issue through MCP", "issues-get_issue" in tools,
                 ", ".join(map(str, tools)))  # fmt: skip
         if live.ok:
             w = live.steps["write"].output
-            r.check("one test file per planned case, all valid Python",
-                    len(w["files"]) == 2 and not w["invalid"], "; ".join(w["invalid"]))  # fmt: skip
+            r.check("one note per planned step", len(w["files"]) == 2, ", ".join(w["files"]))
             c = live.steps["check"].output
-            r.p(f"pytest on the generated tests: **{c['summary'] or 'no summary'}** "
-                "(informational: the model wrote these tests, cam only runs them)")  # fmt: skip
+            r.p(f"Note check on the generated notes: **{c['summary']}** "
+                "(informational: the model wrote these notes, cam only checks them)")  # fmt: skip
             r.check("tokens were counted across all sessions", live.input_tokens > 0 and live.output_tokens > 0,
                     f"{live.input_tokens} in / {live.output_tokens} out")  # fmt: skip
 
@@ -1007,57 +1005,49 @@ def step_table(r: Report, info: Any) -> None:
 
 
 # -- Phase 5 ----------------------------------------------------------------------------------
-DURABLE_APP = "qa-durable"
+DURABLE_APP = "demo-durable"
 CRASH_HELPER = ROOT / "tests" / "crash_worker.py"
 DEMO_SCRIPT = ROOT / "scripts" / "phase_demo.py"
 
 
-async def write_draft(ctx: Any) -> dict[str, Any]:
-    """Transform: write the approved draft test to a folder named after the pipeline run."""
-    import tempfile
-
-    out = Path(tempfile.gettempdir()) / "cam-demo-tests" / str(ctx.pipeline_run_id)
-    out.mkdir(parents=True, exist_ok=True)
+async def write_note(ctx: Any) -> dict[str, Any]:
+    """Transform: write the approved draft note to a folder named after the pipeline run."""
+    out = _notes_dir(ctx)
     draft = ctx.steps["draft"]
-    name = "test_" + "".join(c if c.isalnum() else "_" for c in Path(draft["filename"]).stem.lower()).removeprefix(
-        "test_") + ".py"  # fmt: skip
-    invalid = []
-    try:
-        compile(draft["code"], name, "exec")
-    except SyntaxError as exc:
-        invalid.append(f"{name}: {exc.msg} (line {exc.lineno})")
-    (out / name).write_text(draft["code"], encoding="utf-8")
-    return {"dir": str(out), "files": [name], "invalid": invalid}
+    name = _note_file(draft["filename"])
+    (out / name).write_text(draft["content"], encoding="utf-8")
+    return {"dir": str(out), "files": [name]}
 
 
-def fix_review_spec() -> Any:
+def note_review_spec() -> Any:
     from cam.specs import PipelineSpec, RetrySpec, StepSpec
 
     approved = "steps.review.output.approved"
     return PipelineSpec(
-        name="fix-review",
-        description="Draft a regression test, have a person approve it, then write and run it",
+        name="note-review",
+        description="Draft a note, have a person approve it, then write and check it",
         input_schema={"type": "object", "required": ["issue_key"], "properties": {"issue_key": {"type": "string"}}},
         steps=[
             StepSpec(
-                key="draft", type="agent", agent="test-writer", output_schema=GeneratedTest.model_json_schema(),
+                key="draft", type="agent", agent="note-writer", output_schema=Note.model_json_schema(),
                 retry=RetrySpec(max_attempts=2, retry_on=["validation", "timeout"]),
                 input_template=(
                     "Issue {{ input.issue_key }}: logging in with an empty password used to crash. Write one "
-                    "pytest file that checks login('alice', '') now raises ValueError('password is required')."
+                    "short Markdown note that explains how login('alice', '') behaves now and why."
                 ),
             ),
             StepSpec(
                 key="review", type="approval", depends_on=["draft"],
                 config={"approvers": ["lead@demo"], "timeout_s": 3600, "on_timeout": "reject",
-                        "message": "Add {{ steps.draft.output.filename }} to the suite?"},
+                        "message": "Publish {{ steps.draft.output.filename }}?"},
             ),
-            StepSpec(key="write", type="transform", depends_on=["review"], config={"fn": "write_draft"},
+            StepSpec(key="write", type="transform", depends_on=["review"], config={"fn": "write_note"},
                      when=approved),
-            StepSpec(key="check", type="transform", depends_on=["write"], config={"fn": "run_tests"}, when=approved),
+            StepSpec(key="check", type="transform", depends_on=["write"], config={"fn": "check_notes"},
+                     when=approved),
         ],
         output="{'file': steps.draft.output.filename, 'approved_by': steps.review.output.by, "
-        "'pytest': steps.check.output.summary if steps.check.output else none}",
+        "'check': steps.check.output.summary if steps.check.output else none}",
     )  # fmt: skip
 
 
@@ -1067,8 +1057,8 @@ def durable_registries() -> tuple[ToolRegistry, Any]:
     registry = ToolRegistry()
     registry.register(read_repo_file, description="Read a file from the application's repository")
     transforms = TransformRegistry()
-    transforms.register("write_draft", write_draft)
-    transforms.register("run_tests", run_tests)
+    transforms.register("write_note", write_note)
+    transforms.register("check_notes", check_notes)
     return registry, transforms
 
 
@@ -1192,27 +1182,26 @@ async def phase5(dsn: str, r: Report) -> None:
         await am.tools.register_builtins(["view"])
         writer = await am.prompts.new_version(PromptSpec(
             name="writer",
-            template="You are test-writer. Read login.py with read_repo_file, then write one self-contained pytest "
-            "file for what you are asked. The module under test is importable as `login` (`from login import "
-            "login`). Reply with JSON only: a filename like test_<what>.py and the full file content in code.",
+            template="You are note-writer. Read login.py with read_repo_file, then write one short Markdown note "
+            "for what you are asked. Start the note with a '# ' heading. Reply with JSON only: a filename like "
+            "<what>.md and the full note in content.",
         ))  # fmt: skip
         await am.prompts.set_label("writer", "prod", version=writer.version)
-        await am.agents.save_draft(AgentSpec(name="test-writer", description="Writes one pytest file", model=model,
+        await am.agents.save_draft(AgentSpec(name="note-writer", description="Writes one Markdown note", model=model,
                                              prompt="writer@prod", tools=["read_repo_file"]))  # fmt: skip
-        await am.agents.publish("test-writer", label="prod")
-        await am.pipelines.apply(fix_review_spec())
+        await am.agents.publish("note-writer", label="prod")
+        await am.pipelines.apply(note_review_spec())
 
         async def fake(session: Any, prompt: str) -> str:
-            code = (
-                "import pytest\nfrom login import login\n\n\ndef test_empty_password():\n"
-                "    with pytest.raises(ValueError, match='password is required'):\n        login('alice', '')\n"
+            content = (
+                "# Empty passwords\n\nlogin('alice', '') now raises ValueError('password is required').\n"
             )
-            return json.dumps({"filename": "test_empty_password.py", "code": code})  # fmt: skip
+            return json.dumps({"filename": "empty_password.md", "content": content})
 
         real = am.clients._factory
         am.clients._factory = lambda: FakeCopilotClient(fake)
         am.clients._client = None
-        first = await am.pipelines.run("fix-review", {"issue_key": "PROJ-1"})
+        first = await am.pipelines.run("note-review", {"issue_key": "PROJ-1"})
         r.check("the run stopped at the approval step", first.status == "waiting" and first.waiting_for == ("review",),
                 first.status)  # fmt: skip
         try:
@@ -1222,14 +1211,14 @@ async def phase5(dsn: str, r: Report) -> None:
             r.check("only the listed approver may decide", "may not decide" in str(exc), type(exc).__name__)
         await am.pipelines.approve(first.run_id, "review", by="lead@demo", note="looks right")
         done = await am.pipelines.execute(first.run_id)
-        r.check("after approval the run finished and pytest passed",
-                done.ok and "1 passed" in (done.output or {}).get("pytest", ""), json.dumps(done.output))  # fmt: skip
-        second = await am.pipelines.run("fix-review", {"issue_key": "PROJ-2"})
+        r.check("after approval the run finished and the note passed the check",
+                done.ok and (done.output or {}).get("check") == "1 passed, 0 failed", json.dumps(done.output))  # fmt: skip
+        second = await am.pipelines.run("note-review", {"issue_key": "PROJ-2"})
         await am.pipelines.approve(second.run_id, "review", by="lead@demo", approved=False, note="wrong file")
         rejected = await am.pipelines.execute(second.run_id)
         r.check("a rejection fails the run with the reason", rejected.status == "failed"
                 and "rejected by lead@demo: wrong file" in (rejected.error or ""), rejected.error or "")  # fmt: skip
-        third = await am.pipelines.start("fix-review", {"issue_key": "PROJ-3"})
+        third = await am.pipelines.start("note-review", {"issue_key": "PROJ-3"})
         r.check(
             "a queued run can be cancelled", await am.pipelines.cancel(third, by="ops@demo") == "cancelled"
         )
@@ -1242,7 +1231,7 @@ async def phase5(dsn: str, r: Report) -> None:
             return
         r.p("Roughly 2 to 3 premium requests: the interrupted session, its resume (or a new session), "
             "and possibly a repair turn.")  # fmt: skip
-        run_id = await am.pipelines.start("fix-review", {"issue_key": "PROJ-1"})
+        run_id = await am.pipelines.start("note-review", {"issue_key": "PROJ-1"})
         worker_args = [str(DEMO_SCRIPT), "--worker", DURABLE_APP, "--dsn", dsn, "--lease", "4"]
         a = await spawn(*worker_args)
 
@@ -1304,7 +1293,7 @@ async def phase5(dsn: str, r: Report) -> None:
         r.check("the draft step stayed one attempt (the interruption did not use up a retry)",
                 len(draft_rows) == 1 and draft_rows[0].attempt == 1, f"{len(draft_rows)} attempt rows")  # fmt: skip
         if done is not None and done.ok:
-            r.p(f"pytest on the approved test: **{done.output.get('pytest')}** (informational)")
+            r.p(f"Note check on the approved note: **{done.output.get('check')}** (informational)")
 
 
 async def _done(am: AgentManager, run_id: Any) -> Any:

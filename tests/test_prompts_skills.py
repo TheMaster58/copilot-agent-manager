@@ -9,10 +9,10 @@ from cam import AgentManager, NotFoundError, ValidationFailedError
 from cam.specs import PromptSpec, SkillSpec
 
 SKILL_MD = """---
-name: test-design
-description: How to design boundary-value tests
+name: style-guide
+description: How to write clear, consistent answers
 ---
-Use equivalence classes and boundaries.
+Use short sentences and name things the way the user does.
 """
 
 
@@ -20,7 +20,7 @@ async def test_prompt_versions_dedupe_and_labels(am: AgentManager) -> None:
     v1 = await am.prompts.create(
         PromptSpec(
             name="planner",
-            template="Plan tests for {{ product }}.",
+            template="Plan work for {{ product }}.",
             variables_schema={"properties": {"product": {"type": "string"}}},
         )
     )
@@ -29,7 +29,7 @@ async def test_prompt_versions_dedupe_and_labels(am: AgentManager) -> None:
     same = await am.prompts.new_version(
         PromptSpec(
             name="planner",
-            template="Plan tests for {{ product }}.",
+            template="Plan work for {{ product }}.",
             variables_schema={"properties": {"product": {"type": "string"}}},
         )
     )
@@ -38,7 +38,7 @@ async def test_prompt_versions_dedupe_and_labels(am: AgentManager) -> None:
     v2 = await am.prompts.new_version(
         PromptSpec(
             name="planner",
-            template="Plan careful tests for {{ product }}.",
+            template="Plan careful work for {{ product }}.",
             variables_schema={"properties": {"product": {"type": "string"}}},
         )
     )
@@ -50,7 +50,7 @@ async def test_prompt_versions_dedupe_and_labels(am: AgentManager) -> None:
     assert (await am.prompts.get("planner@prod")).version == 2
     assert (await am.prompts.get("planner:1")).version == 1
     assert (
-        await am.prompts.render("planner@prod", {"product": "checkout"}) == "Plan careful tests for checkout."
+        await am.prompts.render("planner@prod", {"product": "checkout"}) == "Plan careful work for checkout."
     )
 
 
@@ -74,18 +74,18 @@ async def test_prompt_versions_are_immutable(am: AgentManager) -> None:
 
 
 async def test_skill_from_dir_and_dedupe(am: AgentManager, tmp_path: Path) -> None:
-    folder = tmp_path / "test-design"
+    folder = tmp_path / "style-guide"
     (folder / "examples").mkdir(parents=True)
     (folder / "SKILL.md").write_text(SKILL_MD)
-    (folder / "examples" / "login.md").write_text("Boundary: empty password")
+    (folder / "examples" / "answer.md").write_text("Example: a short, direct answer")
     v1 = await am.skills.new_version_from_dir(folder)
-    assert (v1.skill, v1.version, v1.files) == ("test-design", 1, ("examples/login.md",))
+    assert (v1.skill, v1.version, v1.files) == ("style-guide", 1, ("examples/answer.md",))
     again = await am.skills.new_version_from_dir(folder)
     assert again.created is False
 
-    await am.skills.set_label("test-design", "prod", version=1)
-    out = await am.skills.export_dir("test-design@prod", tmp_path / "export")
-    assert (out / "examples" / "login.md").read_text() == "Boundary: empty password"
+    await am.skills.set_label("style-guide", "prod", version=1)
+    out = await am.skills.export_dir("style-guide@prod", tmp_path / "export")
+    assert (out / "examples" / "answer.md").read_text() == "Example: a short, direct answer"
 
 
 async def test_skill_front_matter_is_checked(am: AgentManager) -> None:

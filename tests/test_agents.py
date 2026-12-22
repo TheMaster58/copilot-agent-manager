@@ -13,7 +13,7 @@ class RepoFileParams(BaseModel):
 
 
 async def _setup(am: AgentManager) -> None:
-    for name, template in [("reader", "You read code."), ("planner", "You plan tests.")]:
+    for name, template in [("reader", "You read code."), ("planner", "You plan work.")]:
         p = await am.prompts.create(PromptSpec(name=name, template=template))
         await am.prompts.set_label(name, "prod", version=p.version)
     await am.tools.register_builtins(["view", "grep", "glob"])
@@ -114,14 +114,14 @@ async def test_subagents_depth_one(am: AgentManager) -> None:
     await am.agents.publish("code-reader", label="prod")
 
     planner = AgentSpec(
-        name="test-planner",
+        name="planner",
         description="Plans tests",
         model="gpt-5.4",
         prompt="planner@prod",
         subagents=[SubAgentRef(agent="code-reader@prod")],
     )
     await am.agents.save_draft(planner)
-    v1 = await am.agents.publish("test-planner", label="prod")
+    v1 = await am.agents.publish("planner", label="prod")
     assert v1.subagents[0].agent == "code-reader" and v1.subagents[0].label == "prod"
 
     lead = AgentSpec(
@@ -129,7 +129,7 @@ async def test_subagents_depth_one(am: AgentManager) -> None:
         description="Leads",
         model="gpt-5.4",
         prompt="planner@prod",
-        subagents=[SubAgentRef(agent="test-planner")],
+        subagents=[SubAgentRef(agent="planner")],
     )
     await am.agents.save_draft(lead)
     with pytest.raises(ValidationFailedError) as exc:
@@ -141,7 +141,7 @@ async def test_subagent_must_be_published(am: AgentManager) -> None:
     await _setup(am)
     await am.agents.save_draft(_reader())  # draft only, no label
     planner = AgentSpec(
-        name="test-planner",
+        name="planner",
         description="Plans tests",
         model="gpt-5.4",
         prompt="planner@prod",
@@ -149,7 +149,7 @@ async def test_subagent_must_be_published(am: AgentManager) -> None:
     )
     await am.agents.save_draft(planner)
     with pytest.raises(ValidationFailedError) as exc:
-        await am.agents.publish("test-planner")
+        await am.agents.publish("planner")
     assert "code-reader@prod" in str(exc.value)
 
 

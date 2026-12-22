@@ -163,7 +163,7 @@ class PipelineFacade:
 class AgentManager:
     """Entry point bound to one application.
 
-    ``async with AgentManager.from_settings(application="qa-pipeline") as am:`` checks the
+    ``async with AgentManager.from_settings(application="my-app") as am:`` checks the
     schema version, loads the application, syncs registered tools and exposes the services.
     Pass ``actor=`` to use ``am.admin`` (grants, credentials, MCP servers).
     """

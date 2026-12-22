@@ -6,6 +6,9 @@ Agents, prompts, tools, skills, MCP servers and pipelines are stored and version
 Postgres, so the projects that use them can publish, label and roll back agents
 without redeploying code.
 
+cam is a general-purpose library: it manages and runs agents and makes no assumptions about what
+they do. Your application brings its own prompts, tools, MCP servers and pipelines.
+
 > Status: **all six phases of the design are implemented** (v0.6.0). See the [roadmap](#roadmap).
 
 ## What it does
@@ -45,7 +48,7 @@ cam db upgrade
 
 ```yaml
 # cam.yaml
-application: qa-pipeline
+application: my-app
 tools:
   builtin: [view, grep, glob]
 prompts:
@@ -63,9 +66,9 @@ agents:
 
 ```bash
 cam apply cam.yaml            # creates the app, prompt v1, agent v1, labels
-cam agents list --app qa-pipeline
-cam agents show code-reader --app qa-pipeline
-cam agents label code-reader prod --version 1 --app qa-pipeline   # roll back by moving a label
+cam agents list --app my-app
+cam agents show code-reader --app my-app
+cam agents label code-reader prod --version 1 --app my-app   # roll back by moving a label
 ```
 
 ## Quick start (Python)
@@ -76,12 +79,12 @@ import cam
 from cam.specs import AgentSpec, ApplicationSpec, PromptSpec
 
 async def main() -> None:
-    async with cam.AgentManager.from_settings(application="qa-pipeline", create_application=True) as am:
-        p = await am.prompts.create(PromptSpec(name="planner", template="You plan tests for {{ product }}."))
+    async with cam.AgentManager.from_settings(application="my-app", create_application=True) as am:
+        p = await am.prompts.create(PromptSpec(name="planner", template="You plan the work for {{ product }}."))
         await am.prompts.set_label("planner", "prod", version=p.version)
         await am.tools.register_builtins(["view", "grep"])
         await am.agents.save_draft(AgentSpec(
-            name="planner", description="Plans tests", model="gpt-5.4",
+            name="planner", description="Plans the work for a request", model="gpt-5.4",
             prompt="planner@prod", tools=["view", "grep"]))
         v = await am.agents.publish("planner", label="prod")
         print(v.name, v.version, v.status)
@@ -110,7 +113,9 @@ ruff check . && mypy src
 | 6 | Hardening: telemetry, KMS providers, tenant Copilot tokens, retention, load test | ✅ v0.6.0 |
 
 Each phase ships with a **Phase demo** workflow (Actions → Phase demo → Run workflow) that runs an
-end-to-end scenario and writes the results to the run summary.
+end-to-end scenario and writes the results to the run summary. The demos use a small sample
+application (`examples/basic`, a sample source file in `examples/demo_repo` and a demo issue-tracker
+MCP server in `examples/mcp`); they show the library's features and are not part of it.
 
 ## License
 

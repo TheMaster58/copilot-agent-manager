@@ -1,21 +1,21 @@
-# Phase 1 example, second revision: new planner prompt and a cheaper model for code-reader.
-application: qa-pipeline
-display_name: QA pipeline
+# Second revision of the example: a new planner prompt and a cheaper model for code-reader.
+application: demo-app
+display_name: Demo app
 tools:
   builtin: [view, grep, glob]
 prompts:
   - name: code-reader
     template: You read application source code and explain how a feature behaves. Never edit files.
     labels: [prod]
-  - name: test-planner
-    template_file: prompts/test-planner.md
+  - name: planner
+    template_file: prompts/planner.md
     variables_schema:
       type: object
       properties:
-        product: {type: string, default: the web app}
+        product: {type: string, default: the app}
     labels: [prod]
 skills:
-  - path: skills/test-design
+  - path: skills/planning
     labels: [prod]
 agents:
   - name: code-reader
@@ -24,18 +24,18 @@ agents:
     prompt: code-reader@prod
     tools: [view, grep, glob]
     labels: [prod]
-  - name: test-planner
-    description: Turns a requirement into a prioritised test plan
+  - name: planner
+    description: Turns a request into a short, prioritised plan
     model: gpt-5.4
-    prompt: test-planner@prod
-    skills: [test-design@prod]
+    prompt: planner@prod
+    skills: [planning@prod]
     subagents:
       - agent: code-reader@prod
     output_schema:
       type: object
-      required: [cases]
+      required: [steps]
       properties:
-        cases:
+        steps:
           type: array
           items: {type: object, required: [title], properties: {title: {type: string}}}
     labels: [prod]

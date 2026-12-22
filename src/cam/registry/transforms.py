@@ -1,8 +1,8 @@
 """In-process registry of transform functions for pipeline ``transform`` steps.
 
-    @cam.transform("write_tests")
-    async def write_tests(ctx: TransformContext) -> dict:
-        for t in ctx.steps["generate"]:
+    @cam.transform("write_files")
+    async def write_files(ctx: TransformContext) -> dict:
+        for item in ctx.steps["generate"]:
             ...
         return {"files": [...]}
 
